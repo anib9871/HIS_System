@@ -83,6 +83,73 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
+/* EDIT LATEST DOCTOR ROUND FROM NURSE STATION */
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['nurse_action'] ?? '') === 'update_doctor_update') {
+    $editIpdId = (int)($_POST['ipd_id'] ?? 0);
+    $editRoundId = (int)($_POST['round_id'] ?? 0);
+    $validStmt = $tenant_pdo->prepare("SELECT patient_id FROM ipd_admissions WHERE ipd_id = ? AND org_id = ? AND center_id = ? AND status = 1 LIMIT 1");
+    $validStmt->execute([$editIpdId, $org_id, $center_id]);
+    $validAdmissionRow = $validStmt->fetch(PDO::FETCH_ASSOC);
+
+    if (!$validAdmissionRow || $editRoundId < 1) {
+        $err = 'The selected admission or doctor round is not available.';
+    } else {
+        try {
+            $tenant_pdo->beginTransaction();
+            $oldStmt = $tenant_pdo->prepare("SELECT * FROM ipd_ward_rounds WHERE id = ? AND ipd_id = ? AND patient_id = ? AND org_id = ? AND center_id = ? LIMIT 1 FOR UPDATE");
+            $oldStmt->execute([$editRoundId, $editIpdId, (int)$validAdmissionRow['patient_id'], $org_id, $center_id]);
+            $oldRound = $oldStmt->fetch(PDO::FETCH_ASSOC);
+            if (!$oldRound) throw new RuntimeException('Doctor round not found for this admission.');
+
+            $items = json_decode((string)($_POST['prescription_items_json'] ?? '[]'), true);
+            if (!is_array($items) || json_last_error() !== JSON_ERROR_NONE) throw new RuntimeException('Medicine details are invalid.');
+            $items = array_values(array_filter($items, static function($item) {
+                return is_array($item) && trim((string)($item['name'] ?? $item['medicine_name'] ?? '')) !== '';
+            }));
+            $prescription = json_decode((string)($oldRound['prescription_json'] ?? '{}'), true);
+            if (!is_array($prescription)) $prescription = [];
+            $prescription['items'] = $items;
+
+            $updates = [
+                'symptoms' => trim((string)($_POST['symptoms'] ?? '')),
+                'diagnosis' => trim((string)($_POST['diagnosis'] ?? '')),
+                'investigations' => trim((string)($_POST['investigations'] ?? '')),
+                'advice' => trim((string)($_POST['advice'] ?? '')),
+                'doctor_notes' => trim((string)($_POST['doctor_notes'] ?? '')),
+                'prescription_json' => json_encode($prescription, JSON_UNESCAPED_UNICODE)
+            ];
+            $sets = []; $params = []; $changes = [];
+            foreach ($updates as $field => $newValue) {
+                $oldValue = $oldRound[$field] ?? null;
+                if ((string)$oldValue !== (string)$newValue) {
+                    $sets[] = "`$field` = ?";
+                    $params[] = $newValue;
+                    $changes[] = ['field_name'=>$field, 'old_value'=>$oldValue, 'new_value'=>$newValue];
+                }
+            }
+            if ($sets) {
+                $params = array_merge($params, [$editRoundId, $editIpdId, (int)$validAdmissionRow['patient_id'], $org_id, $center_id]);
+                $upd = $tenant_pdo->prepare("UPDATE ipd_ward_rounds SET " . implode(', ', $sets) . " WHERE id = ? AND ipd_id = ? AND patient_id = ? AND org_id = ? AND center_id = ?");
+                $upd->execute($params);
+                audit_log_event($tenant_pdo, [
+                    'org_id'=>$org_id, 'center_id'=>$center_id, 'user_id'=>$user_id,
+                    'action_type'=>'UPDATE', 'module_name'=>'IPD NURSE STATION',
+                    'table_name'=>'ipd_ward_rounds', 'record_id'=>$editRoundId,
+                    'patient_id'=>(int)$validAdmissionRow['patient_id'], 'transaction_id'=>$editIpdId,
+                    'reason'=>'Doctor clinical update and medicine orders edited from Nurse Station',
+                    'changes'=>$changes
+                ]);
+            }
+            $tenant_pdo->commit();
+            $_SESSION['swal_success'] = 'Doctor clinical update and medicine orders updated successfully.';
+            header("Location: ipd_nurse_station.php?ipd_id=" . $editIpdId); exit;
+        } catch (Throwable $e) {
+            if ($tenant_pdo->inTransaction()) $tenant_pdo->rollBack();
+            $err = $e->getMessage();
+        }
+    }
+}
+
 /* ==========================================================
    FETCH ADMITTED PATIENTS (WARD QUEUE)
    ========================================================== */
@@ -128,7 +195,7 @@ if ($selected_ipd_id > 0) {
 
     if ($selected) {
         // Fetch Latest Doctor's Orders
-        $stmt = $tenant_pdo->prepare("SELECT prescription_json, doctor_notes, round_date, vitals_json, symptoms, diagnosis, investigations, advice FROM ipd_ward_rounds WHERE ipd_id = ? AND org_id = ? AND center_id = ? ORDER BY round_date DESC, id DESC LIMIT 1");
+        $stmt = $tenant_pdo->prepare("SELECT id, prescription_json, doctor_notes, round_date, vitals_json, symptoms, diagnosis, investigations, advice FROM ipd_ward_rounds WHERE ipd_id = ? AND org_id = ? AND center_id = ? ORDER BY round_date DESC, id DESC LIMIT 1");
         $stmt->execute([$selected_ipd_id, $org_id, $center_id]);
         if ($latest = $stmt->fetch(PDO::FETCH_ASSOC)) {
             $latest_doctor_round = $latest;
@@ -304,9 +371,12 @@ input[type="datetime-local"], input[type="text"] { text-transform: none; }
 
                     <?php if(!empty($latest_doctor_round)): ?>
                         <div class="doctor-notes-box">
-                            <div class="d-flex justify-content-between align-items-center mb-2">
+                            <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
                                 <h6 class="fw-bold text-dark small mb-0"><i class="bi bi-clipboard2-pulse-fill text-warning me-2"></i>LATEST DOCTOR CLINICAL UPDATE</h6>
-                                <span class="badge bg-warning-subtle text-dark"><?= htmlspecialchars(date('d-M-Y h:i A', strtotime($latest_doctor_round['round_date']))) ?></span>
+                                <div class="d-flex align-items-center gap-2">
+                                    <span class="badge bg-warning-subtle text-dark"><?= htmlspecialchars(date('d-M-Y h:i A', strtotime($latest_doctor_round['round_date']))) ?></span>
+                                    <button type="button" class="btn btn-sm btn-outline-primary py-1 px-2" style="font-size:10px;" onclick="openDoctorUpdateEditor('clinical')"><i class="bi bi-pencil-square me-1"></i>EDIT DOCTOR UPDATE</button>
+                                </div>
                             </div>
                             <?php foreach (['symptoms' => 'SYMPTOMS', 'diagnosis' => 'DIAGNOSIS', 'investigations' => 'INVESTIGATIONS', 'advice' => 'ADVICE', 'doctor_notes' => 'DOCTOR NOTES / INSTRUCTIONS'] as $field => $label): ?>
                                 <?php if (trim((string)($latest_doctor_round[$field] ?? '')) !== ''): ?>
@@ -332,6 +402,9 @@ input[type="datetime-local"], input[type="text"] { text-transform: none; }
                             <div class="card border h-100">
                                 <div class="card-header bg-light py-2 px-3 border-bottom d-flex justify-content-between align-items-center">
                                     <h6 class="mb-0 fw-bold text-dark small"><i class="bi bi-capsule text-danger me-2"></i>ACTIVE DOCTOR ORDERS</h6>
+                                    <?php if (!empty($latest_doctor_round['id'])): ?>
+                                        <button type="button" class="btn btn-sm btn-outline-primary py-1 px-2" style="font-size:10px;" onclick="openDoctorUpdateEditor('medicines')"><i class="bi bi-pencil-square me-1"></i>EDIT ORDERS</button>
+                                    <?php endif; ?>
                                 </div>
                                 <div class="card-body p-3" style="background: #f8fafc; max-height: 450px; overflow-y: auto;">
                                     <?php if(empty($latest_rx_items)): ?>
@@ -450,6 +523,49 @@ input[type="datetime-local"], input[type="text"] { text-transform: none; }
     </div>
 </div>
 
+<!-- EDIT LATEST DOCTOR CLINICAL UPDATE AND MEDICINES -->
+<?php if ($selected && !empty($latest_doctor_round['id'])): ?>
+<?php $editRx = json_decode((string)($latest_doctor_round['prescription_json'] ?? '{}'), true); $editItems = is_array($editRx['items'] ?? null) ? $editRx['items'] : []; ?>
+<div class="modal fade" id="editDoctorUpdateModal" tabindex="-1" aria-hidden="true">
+ <div class="modal-dialog modal-xl modal-dialog-scrollable"><div class="modal-content">
+  <form method="POST" id="editDoctorUpdateForm">
+   <input type="hidden" name="nurse_action" value="update_doctor_update">
+   <input type="hidden" name="ipd_id" value="<?= (int)$selected_ipd_id ?>">
+   <input type="hidden" name="round_id" value="<?= (int)$latest_doctor_round['id'] ?>">
+   <input type="hidden" name="prescription_items_json" id="edit_prescription_items_json" value="[]">
+   <div class="modal-header py-2 bg-light"><h6 class="modal-title fw-bold"><i class="bi bi-pencil-square text-primary me-2"></i>EDIT DOCTOR UPDATE & ORDERS</h6><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+   <div class="modal-body">
+    <div class="row g-2 mb-3">
+     <?php foreach (['symptoms'=>'Symptoms / Complaints','diagnosis'=>'Diagnosis','investigations'=>'Investigations','advice'=>'Advice','doctor_notes'=>'Doctor Notes / Instructions'] as $field=>$label): ?>
+      <div class="col-md-6"><label class="form-label small fw-bold"><?= htmlspecialchars($label) ?></label><textarea class="form-control form-control-sm" rows="2" name="<?= $field ?>" id="edit_doctor_<?= $field ?>" style="text-transform:none;"><?= htmlspecialchars((string)($latest_doctor_round[$field] ?? '')) ?></textarea></div>
+     <?php endforeach; ?>
+    </div>
+    <div class="d-flex justify-content-between align-items-center mb-2"><h6 class="fw-bold small mb-0"><i class="bi bi-capsule text-danger me-1"></i>MEDICINE ORDERS</h6><button type="button" class="btn btn-sm btn-outline-success" onclick="addEditMedicineRow()"><i class="bi bi-plus-lg me-1"></i>ADD MEDICINE</button></div>
+    <div class="table-responsive border rounded"><table class="table table-sm align-middle mb-0" style="min-width:850px;font-size:11px;">
+     <thead class="table-light"><tr><th>MEDICINE</th><th>STRENGTH</th><th>DOSE</th><th>FREQUENCY</th><th>MEAL</th><th>FORM</th><th>DURATION</th><th>QTY</th><th></th></tr></thead>
+     <tbody id="editMedicineRows">
+      <?php foreach ($editItems as $med): if (!is_array($med)) continue; ?>
+       <tr class="edit-med-row" data-original="<?= htmlspecialchars(json_encode($med, JSON_UNESCAPED_UNICODE | JSON_HEX_APOS | JSON_HEX_QUOT), ENT_QUOTES, 'UTF-8') ?>">
+        <td><input class="form-control form-control-sm" data-field="name" value="<?= htmlspecialchars((string)($med['name'] ?? $med['medicine_name'] ?? '')) ?>"></td>
+        <td><input class="form-control form-control-sm" data-field="strength" value="<?= htmlspecialchars((string)($med['strength'] ?? '')) ?>"></td>
+        <td><input class="form-control form-control-sm" data-field="dose" value="<?= htmlspecialchars((string)($med['dose'] ?? $med['dosage'] ?? '')) ?>"></td>
+        <td><input class="form-control form-control-sm" data-field="freq" value="<?= htmlspecialchars((string)($med['freq'] ?? $med['frequency'] ?? '')) ?>"></td>
+        <td><input class="form-control form-control-sm" data-field="meal" value="<?= htmlspecialchars((string)($med['meal'] ?? '')) ?>"></td>
+        <td><input class="form-control form-control-sm" data-field="form" value="<?= htmlspecialchars((string)($med['form'] ?? '')) ?>"></td>
+        <td><input class="form-control form-control-sm" data-field="duration" value="<?= htmlspecialchars((string)($med['duration'] ?? '')) ?>"></td>
+        <td><input class="form-control form-control-sm" data-field="qty" value="<?= htmlspecialchars((string)($med['qty'] ?? $med['quantity'] ?? '')) ?>"></td>
+        <td><button type="button" class="btn btn-sm btn-outline-danger" onclick="this.closest('tr').remove()"><i class="bi bi-trash"></i></button></td>
+       </tr>
+      <?php endforeach; ?>
+     </tbody></table></div>
+    <small class="text-muted d-block mt-2">This updates the existing latest doctor round. Changes are recorded in System Audit Trail.</small>
+   </div>
+   <div class="modal-footer py-2"><button type="button" class="btn btn-sm btn-secondary" data-bs-dismiss="modal">CANCEL</button><button type="submit" class="btn btn-sm btn-primary fw-bold"><i class="bi bi-save me-1"></i>UPDATE DOCTOR RECORD</button></div>
+  </form>
+ </div></div>
+</div>
+<?php endif; ?>
+
 <!-- GIVE MEDICINE MODAL -->
 <div class="modal fade" id="giveMedicineModal" tabindex="-1" aria-hidden="true">
     <div class="modal-dialog modal-dialog-centered modal-sm">
@@ -512,6 +628,46 @@ function openGiveModal(medName, medDose) {
     document.getElementById('modal_med_dose').value = medDose;
     bootstrap.Modal.getOrCreateInstance(document.getElementById('giveMedicineModal')).show();
 }
+
+function openDoctorUpdateEditor(tab) {
+    const el = document.getElementById('editDoctorUpdateModal');
+    if (!el) return;
+    bootstrap.Modal.getOrCreateInstance(el).show();
+    setTimeout(() => {
+        if (tab === 'medicines') document.querySelector('#editMedicineRows input')?.focus();
+        else document.getElementById('edit_doctor_symptoms')?.focus();
+    }, 200);
+}
+function addEditMedicineRow() {
+    const tbody = document.getElementById('editMedicineRows');
+    if (!tbody) return;
+    const tr = document.createElement('tr');
+    tr.className = 'edit-med-row'; tr.dataset.original = '{}';
+    ['name','strength','dose','freq','meal','form','duration','qty'].forEach(field => {
+        const td = document.createElement('td'), input = document.createElement('input');
+        input.className = 'form-control form-control-sm'; input.dataset.field = field; input.placeholder = field.toUpperCase();
+        td.appendChild(input); tr.appendChild(td);
+    });
+    const td = document.createElement('td'), btn = document.createElement('button');
+    btn.type = 'button'; btn.className = 'btn btn-sm btn-outline-danger'; btn.innerHTML = '<i class="bi bi-trash"></i>';
+    btn.addEventListener('click', () => tr.remove()); td.appendChild(btn); tr.appendChild(td); tbody.appendChild(tr);
+}
+document.getElementById('editDoctorUpdateForm')?.addEventListener('submit', function () {
+    const items = [];
+    document.querySelectorAll('#editMedicineRows .edit-med-row').forEach(row => {
+        let item = {}; try { item = JSON.parse(row.dataset.original || '{}'); } catch (e) {}
+        row.querySelectorAll('[data-field]').forEach(input => {
+            const field = input.dataset.field, value = input.value.trim();
+            const aliases = {name:['name','medicine_name'], dose:['dose','dosage'], freq:['freq','frequency'], qty:['qty','quantity']};
+            const keys = aliases[field] || [field];
+            const key = keys.find(k => Object.prototype.hasOwnProperty.call(item,k)) || keys[0];
+            if (value !== '' || Object.prototype.hasOwnProperty.call(item,key)) item[key] = value;
+        });
+        if (String(item.name || item.medicine_name || '').trim() !== '') items.push(item);
+    });
+    document.getElementById('edit_prescription_items_json').value = JSON.stringify(items);
+});
+
 
 // Simple search for left panel
 document.getElementById('patientSearch')?.addEventListener('keyup', function() {
