@@ -857,13 +857,8 @@ document.addEventListener('DOMContentLoaded', function () {
     // Load every active master once. Opening the modal must not re-apply a template
     // or clear the doctor's current selections.
     fetchMasters();
-    const roundModal = document.getElementById('combinedConsultationModal');
-    roundModal?.addEventListener('shown.bs.modal', function () {
-        const templateSelect = document.getElementById('prescription_template_id');
-        if (templateSelect?.value && lastAppliedTemplateId !== templateSelect.value) {
-            applyPrescriptionTemplate();
-        }
-    });
+    // Templates are applied only when the doctor explicitly clicks LOAD TEMPLATE.
+    // Opening the modal must not preselect clinical notes or append template medicines.
     document.querySelectorAll('#combinedConsultationModal input[type="text"], #combinedConsultationModal textarea').forEach(field => {
         field.addEventListener('input', function () {
             const start = this.selectionStart; const end = this.selectionEnd;
@@ -1254,24 +1249,15 @@ function parseTemplateClinicalValues(raw) {
 }
 
 function applyTemplateClinicalDefaults(template) {
-    const fields = {
-        symptom: template.default_symptoms,
-        diagnosis: template.default_diagnosis,
-        investigation: template.default_investigations,
-        advice: template.default_advice
-    };
-    activeTemplateOptions = {};
-    Object.entries(fields).forEach(([type, raw]) => {
-        const defaults = parseTemplateClinicalValues(raw);
-        activeTemplateOptions[type] = [...new Set(defaults.map(v => v.toUpperCase()))];
-        defaults.forEach(value => {
-            if (!selectedData[type].some(existing => existing.toLowerCase() === value.toLowerCase())) {
-                selectedData[type].push(value);
-            }
-        });
+    // Template defaults are suggestions only. Never preselect clinical notes.
+    // A note appears in the selected chips and is saved only after doctor selection.
+    activeTemplateOptions = null;
+    ['symptom', 'diagnosis', 'investigation', 'advice'].forEach(type => {
+        const input = document.getElementById(type + 'Search');
+        if (input) input.value = '';
         renderChips(type);
-        // Refresh an already-open list so non-template master items disappear immediately.
         showMasterOptions(type);
+        document.getElementById(type + 'MasterOptions')?.classList.remove('show');
     });
 }
 
@@ -1294,8 +1280,7 @@ function applyPrescriptionTemplate(options = {}) {
             const t = data.template;
             lastAppliedTemplateId = String(tId);
 
-            // Load the selected template's clinical defaults into their visible chips.
-            // Existing patient-specific selections are preserved and not duplicated.
+            // Template clinical defaults are not auto-selected. Only doctor-selected chips are saved.
             applyTemplateClinicalDefaults(t);
 
             // IMPORTANT:
@@ -1318,7 +1303,7 @@ function applyPrescriptionTemplate(options = {}) {
             document.getElementById('meds-pane')?.classList.remove('d-none');
 
             // Append template medicines without deleting medicines already entered.
-            // Clinical dropdowns are restricted to the selected template's configured defaults.
+            // Clinical notes remain unselected until the doctor manually chooses them.
             const existingMedicineKeys = new Set(medicineList.map(item =>
                 String(item.medicine_id || item.medicine_name || item.name || '').trim().toLowerCase()
             ));
@@ -1368,7 +1353,15 @@ function prepareNewWardRound() {
     document.getElementById('prescription_template_id').value = '';
     activeTemplateOptions = null;
     lastAppliedTemplateId = '';
-    fetchMasters().then(() => selectAndApplyDepartmentTemplate());
+    fetchMasters().then(() => {
+        const select = document.getElementById('prescription_template_id');
+        if (select && departmentDefaultTemplateId) {
+            const exists = Array.from(select.options).some(option =>
+                option.value === String(departmentDefaultTemplateId)
+            );
+            if (exists) select.value = String(departmentDefaultTemplateId);
+        }
+    });
 }
 
 function splitSavedClinicalValues(raw) {
@@ -1421,13 +1414,16 @@ function editWardRound(button) {
         document.getElementById('doctor_notes').value = round.doctor_notes || '';
         document.getElementById('prescription_items_json').value = JSON.stringify(medicineList);
         document.getElementById('vitals_json').value = JSON.stringify(vitals);
-        // Re-select the template mapped to this patient's department and apply its defaults automatically.
+        // Keep the saved round exactly as recorded; do not append template defaults.
         activeTemplateOptions = null;
         lastAppliedTemplateId = '';
+        const templateSelect = document.getElementById('prescription_template_id');
+        if (templateSelect && departmentDefaultTemplateId) {
+            templateSelect.value = String(departmentDefaultTemplateId);
+        }
 
         const modalEl = document.getElementById('combinedConsultationModal');
         bootstrap.Modal.getOrCreateInstance(modalEl).show();
-        selectAndApplyDepartmentTemplate();
     }).catch(() => Swal.fire('Error', 'Unable to load master data for editing.', 'error'));
 }
 
