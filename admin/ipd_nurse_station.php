@@ -16,6 +16,54 @@ $selected_ipd_id = (int)($_GET['ipd_id'] ?? 0);
 $err = '';
 $success = '';
 
+// BED TRANSFER: keep admission active and preserve a complete movement history.
+try {
+    $tenant_pdo->exec("CREATE TABLE IF NOT EXISTS ipd_bed_transfers (
+        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+        org_id INT NOT NULL, center_id INT NOT NULL, ipd_id INT NOT NULL, patient_id INT NOT NULL,
+        from_bed_id INT NOT NULL, to_bed_id INT NOT NULL, transferred_by INT NOT NULL,
+        transferred_at DATETIME NOT NULL, reason VARCHAR(500) NULL,
+        INDEX idx_ipd_bed_transfer (org_id, center_id, ipd_id),
+        INDEX idx_transfer_date (transferred_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+} catch (Throwable $e) { }
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['transfer_ipd_bed'])) {
+    $transferIpdId = (int)($_POST['transfer_ipd_id'] ?? 0);
+    $targetBedId = (int)($_POST['target_bed_id'] ?? 0);
+    $transferReason = trim((string)($_POST['transfer_reason'] ?? ''));
+    try {
+        if ($transferIpdId < 1 || $targetBedId < 1) throw new RuntimeException('Please select a valid patient and destination bed.');
+        $tenant_pdo->beginTransaction();
+        $lockAdmission = $tenant_pdo->prepare("SELECT ipd_id, patient_id, bed_id FROM ipd_admissions WHERE ipd_id=? AND org_id=? AND center_id=? AND status=1 FOR UPDATE");
+        $lockAdmission->execute([$transferIpdId, $org_id, $center_id]);
+        $admissionRow = $lockAdmission->fetch(PDO::FETCH_ASSOC);
+        if (!$admissionRow) throw new RuntimeException('Active IPD admission not found.');
+        $fromBedId = (int)$admissionRow['bed_id'];
+        if ($fromBedId === $targetBedId) throw new RuntimeException('Patient is already assigned to this bed.');
+        $lockTarget = $tenant_pdo->prepare("SELECT bd.id, r.room_no, bd.bed_no, b.building_name FROM master_beds bd JOIN master_rooms r ON r.id=bd.room_id JOIN master_buildings b ON b.id=r.building_id WHERE bd.id=? AND bd.org_id=? AND bd.status=1 FOR UPDATE");
+        $lockTarget->execute([$targetBedId, $org_id]);
+        $targetRow = $lockTarget->fetch(PDO::FETCH_ASSOC);
+        if (!$targetRow) throw new RuntimeException('Destination bed is unavailable or invalid.');
+        $occupied = $tenant_pdo->prepare("SELECT COUNT(*) FROM ipd_admissions WHERE org_id=? AND center_id=? AND status=1 AND bed_id=? AND ipd_id<>?");
+        $occupied->execute([$org_id, $center_id, $targetBedId, $transferIpdId]);
+        if ((int)$occupied->fetchColumn() > 0) throw new RuntimeException('Selected bed is already occupied. Please refresh and choose another bed.');
+        $tenant_pdo->prepare("UPDATE ipd_admissions SET bed_id=? WHERE ipd_id=? AND org_id=? AND center_id=? AND status=1")
+                   ->execute([$targetBedId, $transferIpdId, $org_id, $center_id]);
+        $tenant_pdo->prepare("INSERT INTO ipd_bed_transfers (org_id, center_id, ipd_id, patient_id, from_bed_id, to_bed_id, transferred_by, transferred_at, reason) VALUES (?, ?, ?, ?, ?, ?, ?, NOW(), ?)")
+                   ->execute([$org_id, $center_id, $transferIpdId, (int)$admissionRow['patient_id'], $fromBedId, $targetBedId, $user_id, $transferReason]);
+        $transferId = (int)$tenant_pdo->lastInsertId();
+        audit_log_event($tenant_pdo, ['org_id'=>$org_id,'center_id'=>$center_id,'user_id'=>$user_id,'action_type'=>'UPDATE','module_name'=>'IPD BED TRANSFER','table_name'=>'ipd_admissions','record_id'=>$transferIpdId,'patient_id'=>(int)$admissionRow['patient_id'],'transaction_id'=>$transferIpdId,'reason'=>$transferReason !== '' ? $transferReason : 'Patient transferred to another bed','changes'=>[['field_name'=>'bed_id','old_value'=>$fromBedId,'new_value'=>$targetBedId]]]);
+        $tenant_pdo->commit();
+        $_SESSION['swal_success'] = 'Patient transferred to ' . $targetRow['building_name'] . ' / Room ' . $targetRow['room_no'] . ' / Bed ' . $targetRow['bed_no'];
+        header('Location: ' . 'ipd_nurse_station.php?ipd_id=' . $transferIpdId); exit;
+    } catch (Throwable $e) {
+        if ($tenant_pdo->inTransaction()) $tenant_pdo->rollBack();
+        $_SESSION['swal_error'] = $e->getMessage();
+        header('Location: ' . 'ipd_nurse_station.php?ipd_id=' . $transferIpdId); exit;
+    }
+}
+
 /* ==========================================================
    SAVE ACTIONS (GIVE MEDICINE & RECORD VITALS)
    ========================================================== */
@@ -176,6 +224,13 @@ try {
     $admitted_patients = $q->fetchAll(PDO::FETCH_ASSOC) ?: [];
 } catch (Exception $e) {}
 
+$transfer_beds = [];
+try {
+    $bedStmt = $tenant_pdo->prepare("SELECT bd.id AS bed_id, bd.bed_no, r.room_no, b.building_name FROM master_beds bd JOIN master_rooms r ON r.id=bd.room_id JOIN master_buildings b ON b.id=r.building_id WHERE bd.org_id=? AND bd.status=1 AND bd.id NOT IN (SELECT bed_id FROM ipd_admissions WHERE org_id=? AND center_id=? AND status=1) ORDER BY b.building_name, r.room_no, bd.bed_no");
+    $bedStmt->execute([$org_id, $org_id, $center_id]);
+    $transfer_beds = $bedStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+} catch (Exception $e) {}
+
 /* ==========================================================
    SELECTED PATIENT DETAILS & CLINICAL DATA
    ========================================================== */
@@ -307,7 +362,7 @@ input[type="datetime-local"], input[type="text"] { text-transform: none; }
                         <div class="text-end d-flex flex-column align-items-end">
                             <div class="fw-bold text-danger fs-6 mb-1">BED: <?= htmlspecialchars(($selected['room_no'] ?? '') . ' - ' . ($selected['bed_no'] ?? '')) ?></div>
                             <div class="small text-dark fw-bold" style="font-size:10px;">DR. <?= htmlspecialchars(strtoupper($selected['doctor_name'] ?? 'N/A')) ?></div>
-                            <a class="btn btn-sm btn-outline-primary mt-1" style="font-size:10px;" href="ipd_nurse_station.php?ipd_id=<?= (int)$selected_ipd_id ?>"><i class="bi bi-arrow-clockwise me-1"></i>REFRESH CLINICAL DATA</a>
+                            <div class="d-flex gap-1 mt-1"><button type="button" class="btn btn-sm btn-warning fw-bold" style="font-size:10px;" onclick="openNurseBedTransfer(<?= (int)$selected['ipd_id'] ?>, <?= (int)$selected['bed_id'] ?>)"><i class="bi bi-arrow-left-right me-1"></i>TRANSFER BED</button><a class="btn btn-sm btn-outline-primary" style="font-size:10px;" href="ipd_nurse_station.php?ipd_id=<?= (int)$selected_ipd_id ?>"><i class="bi bi-arrow-clockwise me-1"></i>REFRESH CLINICAL DATA</a></div>
                         </div>
                     </div>
 
@@ -566,6 +621,16 @@ input[type="datetime-local"], input[type="text"] { text-transform: none; }
 </div>
 <?php endif; ?>
 
+<!-- IPD BED TRANSFER MODAL -->
+<div class="modal fade" id="nurseBedTransferModal" tabindex="-1" aria-hidden="true"><div class="modal-dialog modal-dialog-centered"><div class="modal-content border-0 shadow">
+  <div class="modal-header bg-light py-2"><h6 class="modal-title fw-bold"><i class="bi bi-arrow-left-right text-warning me-2"></i>TRANSFER PATIENT BED</h6><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+  <form method="POST"><div class="modal-body"><input type="hidden" name="transfer_ipd_bed" value="1"><input type="hidden" name="transfer_ipd_id" id="nurse_transfer_ipd_id"><input type="hidden" name="current_bed_id" id="nurse_transfer_current_bed">
+    <div class="mb-2"><label class="form-label small fw-bold">DESTINATION BED *</label><select name="target_bed_id" class="form-select form-select-sm" required><option value="">SELECT AVAILABLE BED</option><?php foreach ($transfer_beds as $bedOption): ?><option value="<?= (int)$bedOption['bed_id'] ?>"><?= htmlspecialchars($bedOption['building_name'].' / ROOM '.$bedOption['room_no'].' / BED '.$bedOption['bed_no']) ?></option><?php endforeach; ?></select></div>
+    <div><label class="form-label small fw-bold">REASON (OPTIONAL)</label><textarea name="transfer_reason" class="form-control form-control-sm" rows="2" placeholder="E.G. SHIFT TO ICU / BED MAINTENANCE"></textarea></div>
+    <div class="alert alert-warning small mt-3 mb-0 py-2">ADMISSION, CLINICAL NOTES AND BILLING WILL REMAIN LINKED TO THE SAME IPD NUMBER.</div>
+  </div><div class="modal-footer py-2"><button type="button" class="btn btn-light btn-sm" data-bs-dismiss="modal">CANCEL</button><button type="submit" class="btn btn-warning btn-sm fw-bold">CONFIRM TRANSFER</button></div></form>
+</div></div></div>
+
 <!-- GIVE MEDICINE MODAL -->
 <div class="modal fade" id="giveMedicineModal" tabindex="-1" aria-hidden="true">
     <div class="modal-dialog modal-dialog-centered modal-sm">
@@ -604,6 +669,17 @@ input[type="datetime-local"], input[type="text"] { text-transform: none; }
 
 <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
 <script>
+<?php if (isset($_SESSION['swal_success'])): ?>Swal.fire({icon:'success',title:'Success',text:<?= json_encode($_SESSION['swal_success']) ?>,timer:2200,showConfirmButton:false});<?php unset($_SESSION['swal_success']); endif; ?>
+<?php if (isset($_SESSION['swal_error'])): ?>Swal.fire({icon:'error',title:'Transfer Failed',text:<?= json_encode($_SESSION['swal_error']) ?>});<?php unset($_SESSION['swal_error']); endif; ?>
+function openNurseBedTransfer(ipdId, currentBedId) {
+    document.getElementById('nurse_transfer_ipd_id').value = ipdId;
+    document.getElementById('nurse_transfer_current_bed').value = currentBedId;
+    const modal = document.getElementById('nurseBedTransferModal');
+    const select = modal.querySelector('select[name="target_bed_id"]');
+    Array.from(select.options).forEach(opt => { opt.disabled = opt.value === String(currentBedId); });
+    select.value = '';
+    bootstrap.Modal.getOrCreateInstance(modal).show();
+}
 <?php if (isset($_SESSION['swal_success'])): ?>
     Swal.fire({
         icon: 'success', 
