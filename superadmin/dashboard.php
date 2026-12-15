@@ -1,5 +1,6 @@
 <?php
 // superadmin/dashboard.php
+require_once __DIR__ . '/cloud_only_guard.php';
 require_once __DIR__ . '/../config/master_db.php';
 require_once __DIR__ . '/layout_header.php';
 
