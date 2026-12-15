@@ -1,5 +1,6 @@
 <?php
 // superadmin/master_user.php
+require_once __DIR__ . '/cloud_only_guard.php';
 require_once __DIR__ . '/../config/master_db.php';
 require_once __DIR__ . '/../config/alerts.php';
 
