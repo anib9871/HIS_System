@@ -7,15 +7,20 @@ if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
 
-require_once __DIR__ . '/config/master_db.php';
+require_once __DIR__ . '/config/runtime_config.php';
 
+if (his_is_lan_mode()) {
+    if (!his_is_lan_installed()) {
+        header("Location: setup/index.php");
+        exit;
+    }
+    require_once __DIR__ . '/config/tenant_db.php';
+} else {
+    require_once __DIR__ . '/config/master_db.php';
+}
 
 $error = '';
 
-/**
- * Select the first page this account is allowed to open after login.
- * Full admins retain Dashboard as their landing page.
- */
 function get_default_admin_page(bool $isFullAdmin, $menuAccess): string
 {
     if ($isFullAdmin) {
@@ -30,12 +35,10 @@ function get_default_admin_page(bool $isFullAdmin, $menuAccess): string
         $menuAccess = [];
     }
 
-    // Dashboard is the preferred landing page when explicitly permitted.
     if (in_array('dashboard', $menuAccess, true)) {
         return 'admin/dashboard.php';
     }
 
-    // Prefer clinical workspaces for staff; Doctor Desk comes first for doctors.
     $pageByPermission = [
         'opd_doctor' => 'admin/opd_doctor.php',
         'opd_appt' => 'admin/opd_appointments.php',
@@ -89,15 +92,9 @@ function get_default_admin_page(bool $isFullAdmin, $menuAccess): string
         }
     }
 
-    // No page permission was assigned. Do not send the user to a forbidden page.
-    return 'no-access.php';
+    return 'admin/no-access.php';
 }
 
-/**
- * Save an allotted center in the session when the account has one.
- * Center information is optional: no center assignment means the topbar
- * should not display a Center section.
- */
 function set_login_center(PDO $pdo, array $account): void
 {
     unset($_SESSION['center_id'], $_SESSION['center_name']);
@@ -111,7 +108,6 @@ function set_login_center(PDO $pdo, array $account): void
             $stmt->execute([$centerId]);
             $centerName = trim((string)($stmt->fetchColumn() ?: ''));
         } catch (Throwable $e) {
-            // Center table/assignment may not be configured for this account.
             $centerName = '';
         }
     }
@@ -124,7 +120,7 @@ function set_login_center(PDO $pdo, array $account): void
 
 // Check already logged in
 if (isset($_SESSION['user_id'])) {
-    if (isset($_SESSION['role_id']) && (int)$_SESSION['role_id'] === 1) {
+    if (!his_is_lan_mode() && isset($_SESSION['role_id']) && (int)$_SESSION['role_id'] === 1) {
         header("Location: superadmin/dashboard.php");
         exit;
     }
@@ -141,6 +137,57 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if ($username === '' || $password === '') {
         $error = "Please fill in both Username and Password!";
+    } elseif (his_is_lan_mode()) {
+        try {
+            $t_stmt = $tenant_pdo->prepare("
+                SELECT u.*, r.role_name
+                FROM tenant_users u
+                LEFT JOIN tenant_roles r ON u.role_id = r.role_id
+                WHERE u.username = ? AND u.status = 1
+                LIMIT 1
+            ");
+            $t_stmt->execute([$username]);
+            $t_user = $t_stmt->fetch(PDO::FETCH_ASSOC);
+
+            if ($t_user && his_password_matches($password, (string)$t_user['password'])) {
+                session_regenerate_id(true);
+
+                $lic = his_read_license();
+                $orgName = (string)($lic['org_name'] ?? 'Hospital');
+                try {
+                    $profName = $tenant_pdo->query("SELECT org_name FROM org_profile WHERE id = 1 LIMIT 1")->fetchColumn();
+                    if (is_string($profName) && trim($profName) !== '') {
+                        $orgName = trim($profName);
+                    }
+                } catch (Throwable $ignored) {}
+
+                $_SESSION['user_id']        = $t_user['user_id'];
+                $_SESSION['username']       = $t_user['username'];
+                $_SESSION['fullname']       = $t_user['fullname'] ?? $t_user['username'];
+                $_SESSION['role_id']        = (int)$t_user['role_id'];
+                $_SESSION['role_name']      = $t_user['role_name'] ?? 'Staff';
+                $_SESSION['org_id']         = max(1, (int)($lic['org_id'] ?? 1));
+                $_SESSION['org_name']       = $orgName;
+                $_SESSION['tenant_db_name'] = (string)his_config('tenant_db', 'his_hospital');
+                $_SESSION['menu_access']    = $t_user['menu_access'] ?? [];
+                $_SESSION['is_admin']       = (int)($t_user['is_admin'] ?? 0);
+                $_SESSION['user_type']      = 'admin';
+                $_SESSION['login_source']   = 'tenant';
+
+                set_login_center($tenant_pdo, $t_user);
+
+                $landingPage = get_default_admin_page(
+                    (int)($_SESSION['is_admin'] ?? 0) === 1,
+                    $_SESSION['menu_access'] ?? []
+                );
+                header("Location: " . $landingPage);
+                exit;
+            } else {
+                $error = "Invalid Username, Password or Inactive Account!";
+            }
+        } catch (PDOException $e) {
+            $error = "Database Error: " . $e->getMessage();
+        }
     } else {
         try {
             // 1. Check in Master DB (user_credentials + master_organization)
@@ -155,8 +202,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $stmt->execute([$username]);
             $user = $stmt->fetch(PDO::FETCH_ASSOC);
 
-            // Keep the existing plain-text password comparison.
-            if ($user && $password === (string)$user['password']) {
+            if ($user && his_password_matches($password, (string)$user['password'])) {
                 session_regenerate_id(true);
 
                 $_SESSION['user_id']        = $user['user_id'];
@@ -166,11 +212,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $_SESSION['role_name']      = $user['role_name'] ?? 'User';
                 $_SESSION['org_id']         = $user['org_id'] ?? null;
                 $_SESSION['org_name']       = $user['org_name'] ?? '';
-                $_SESSION['tenant_db_name'] = $user['db_name'] ?? 'his_tenant_demo';
+                $_SESSION['tenant_db_name'] = $user['db_name'] ?? (string)his_config('tenant_db', 'railway');
                 $_SESSION['menu_access']    = [];
-                $_SESSION['login_source']  = 'master';
+                $_SESSION['login_source']   = 'master';
 
-                // Master DB accounts (except Superadmin) are full Hospital Admins.
                 if ((int)$user['role_id'] === 1) {
                     $_SESSION['user_type'] = 'superadmin';
                     $_SESSION['is_admin'] = 1;
@@ -182,7 +227,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $_SESSION['user_type'] = 'admin';
                 $_SESSION['is_admin']  = 1;
 
-                // Resolve the center only if this master account has a center_id.
                 $tenantDbName = trim((string)($_SESSION['tenant_db_name'] ?? ''));
                 if ($tenantDbName !== '') {
                     try {
@@ -207,7 +251,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 exit;
             }
 
-            // 2. If not found in Master DB, check staff users in tenant DBs.
+            // 2. Check staff users in active Cloud tenant DBs
             $authenticated = false;
             $all_orgs = $master_pdo->query(
                 "SELECT org_id, org_name, db_name FROM master_organization WHERE status = 1"
@@ -239,8 +283,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $t_stmt->execute([$username]);
                     $t_user = $t_stmt->fetch(PDO::FETCH_ASSOC);
 
-                    // Keep the existing plain-text password comparison.
-                    if ($t_user && (string)$t_user['password'] === $password) {
+                    if ($t_user && his_password_matches($password, (string)$t_user['password'])) {
                         session_regenerate_id(true);
 
                         $_SESSION['user_id']        = $t_user['user_id'];
@@ -254,7 +297,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $_SESSION['menu_access']    = $t_user['menu_access'] ?? [];
                         $_SESSION['is_admin']       = (int)($t_user['is_admin'] ?? 0);
                         $_SESSION['user_type']      = 'admin';
-                        $_SESSION['login_source']  = 'tenant';
+                        $_SESSION['login_source']   = 'tenant';
 
                         set_login_center($tenant_check_pdo, $t_user);
 
@@ -267,7 +310,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         exit;
                     }
                 } catch (Throwable $e) {
-                    // Continue checking the remaining active tenant databases.
                     continue;
                 }
             }
@@ -286,7 +328,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>HIS Cloud Platform - Login</title>
+    <title><?= his_is_lan_mode() ? 'HIS Local LAN - Login' : 'HIS Cloud Platform - Login' ?></title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css">
     <style>
@@ -298,11 +340,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     </style>
 </head>
 <body>
-
 <div class="login-card">
     <div class="card-header">
         <h4 class="m-0 fw-bold"><i class="bi bi-hospital-fill text-white me-2"></i>HIS Platform</h4>
-        <small class="text-white-50">Enterprise Multi-Tenant Portal</small>
+        <small class="text-white-50"><?= his_is_lan_mode() ? 'Hospital Local LAN Portal' : 'Enterprise Multi-Tenant Portal' ?></small>
     </div>
     <div class="p-4">
         <?php if (!empty($error)): ?>
@@ -322,6 +363,5 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         </form>
     </div>
 </div>
-
 </body>
 </html>
