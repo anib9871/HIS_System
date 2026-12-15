@@ -1,5 +1,6 @@
 <?php
 // superadmin/layout_header.php
+require_once __DIR__ . '/cloud_only_guard.php';
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
@@ -13,7 +14,7 @@ if (!isset($_SESSION['user_id']) || (isset($_SESSION['user_type']) && $_SESSION[
 $current_page = basename($_SERVER['PHP_SELF']);
 
 // Check active status for Master sub-links
-$master_pages = ['master_organization.php', 'master_role.php', 'master_user.php', 'subscription_plans.php', 'user_credentials.php'];
+$master_pages = ['master_organization.php', 'lan_authorizations.php', 'master_role.php', 'master_user.php', 'subscription_plans.php', 'user_credentials.php'];
 $is_master_active = in_array($current_page, $master_pages);
 ?>
 <!DOCTYPE html>
@@ -315,6 +316,11 @@ $is_master_active = in_array($current_page, $master_pages);
                     <li>
                         <a href="master_organization.php" class="<?= ($current_page == 'master_organization.php') ? 'active-child' : '' ?>">
                             <i class="bi bi-buildings"></i> Master Organization
+                        </a>
+                    </li>
+                    <li>
+                        <a href="lan_authorizations.php" class="<?= ($current_page == 'lan_authorizations.php') ? 'active-child' : '' ?>">
+                            <i class="bi bi-hdd-network"></i> LAN Authorizations
                         </a>
                     </li>
                     <li>
