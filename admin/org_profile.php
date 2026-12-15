@@ -80,14 +80,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_org'])) {
             $_SESSION['org_name'] = $org_name;
             $_SESSION['mnemonic'] = $mnemonic;
 
-            // C. SYNC WITH MASTER DB (Superadmin ko bhi updated naam dikhega)
-            try {
-                require_once __DIR__ . '/../config/master_db.php';
-                if (isset($master_pdo) && isset($_SESSION['org_id'])) {
-                    $master_stmt = $master_pdo->prepare("UPDATE master_organization SET org_name = ? WHERE org_id = ?");
-                    $master_stmt->execute([$org_name, $_SESSION['org_id']]);
-                }
-            } catch (Exception $em) {}
+            // C. SYNC WITH MASTER DB (Cloud mode only)
+            if (function_exists('his_is_cloud_mode') && his_is_cloud_mode()) {
+                try {
+                    require_once __DIR__ . '/../config/master_db.php';
+                    if (isset($master_pdo) && isset($_SESSION['org_id'])) {
+                        $master_stmt = $master_pdo->prepare("UPDATE master_organization SET org_name = ? WHERE org_id = ?");
+                        $master_stmt->execute([$org_name, $_SESSION['org_id']]);
+                    }
+                } catch (Exception $em) {}
+            }
 
             $_SESSION['swal_success'] = "Hospital profile details successfully updated!";
             header("Location: org_profile.php");
