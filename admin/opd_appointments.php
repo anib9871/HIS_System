@@ -202,7 +202,8 @@ if (isset($_GET['q_action']) && (isset($_GET['track_id']) || isset($_GET['appoin
                     'visit_date'=>(string)$appt['appointment_date'], 'token_no'=>(int)($appt['token_no'] ?? 0),
                     'category_id'=>(int)($appt['category_id'] ?? 0), 'insurance_id'=>(int)($appt['insurance_id'] ?? 0),
                     'created_by'=>$created_by, 'payment_status'=>3, 'consultation_fee'=>0,
-                    'discount_amount'=>0, 'discount_percent'=>0, 'remark'=>(string)($appt['remark'] ?? '')
+                    'discount_amount'=>0, 'discount_percent'=>0, 'amount_paid'=>0,
+                    'payment_mode'=>'Unpaid (₹0)', 'remark'=>(string)($appt['remark'] ?? '')
                 ];
                 // Read the actual tenant schema and populate mandatory columns safely.
                 $meta = $tenant_pdo->query("SELECT COLUMN_NAME, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='opd_visits'")->fetchAll(PDO::FETCH_ASSOC);
@@ -855,7 +856,10 @@ $appointments = $tenant_pdo->prepare("
                 AND vq.doctor_id = a.doctor_id
                 AND vq.visit_date = a.appointment_date
               ORDER BY (vq.appointment_id = a.appointment_id) DESC, vq.visit_id DESC LIMIT 1), a.token_no) AS real_token_no,
-            (SELECT vpay.payment_status
+            (SELECT CASE
+                      WHEN vpay.consultation_fee <= 0 AND vpay.amount_paid <= 0 AND UPPER(COALESCE(vpay.payment_mode, '')) NOT LIKE '%FOLLOW%' THEN 3
+                      ELSE vpay.payment_status
+                    END
                FROM opd_visits vpay
               WHERE vpay.org_id = a.org_id AND vpay.center_id = a.center_id
                 AND vpay.appointment_id = a.appointment_id
@@ -2068,6 +2072,16 @@ body.opd-registration-open #pills-tab { display:none !important; }
 
                                         <div class="fw-bold text-dark"><?= htmlspecialchars($row['patient_display_name'] ?? $row['patient_name']) ?></div>
                                         <span class="queue-state-pill <?= htmlspecialchars($rowClass, ENT_QUOTES) ?>"><?= htmlspecialchars($rowStateLabel) ?></span>
+                                        <?php
+                                            $rowPaySt = (string)($row['opd_payment_status'] ?? '');
+                                            if ($rowPaySt === '1') {
+                                                echo '<span class="badge bg-success-subtle text-success border border-success-subtle ms-1" style="font-size:10px;">PAID</span>';
+                                            } elseif ($rowPaySt === '2') {
+                                                echo '<span class="badge bg-warning-subtle text-warning-emphasis border border-warning-subtle ms-1" style="font-size:10px;">PARTIAL</span>';
+                                            } elseif ($rowPaySt === '3' || ($rowPaySt === '' && in_array($rowStateLabel, ['PATIENT PRESENT', 'PATIENT CHECKED IN', 'COMPLETED'], true))) {
+                                                echo '<span class="badge bg-danger-subtle text-danger border border-danger-subtle ms-1" style="font-size:10px;">UNPAID</span>';
+                                            }
+                                        ?>
                                         <?php if (!empty($row['patient_uhid'])): ?><small class="text-muted"><?= htmlspecialchars($row['patient_uhid']) ?></small><?php endif; ?>
                                         <?php if (!empty($row['queue_present_time']) || !empty($row['queue_in_time']) || !empty($row['queue_out_time'])): ?>
                                             <div class="queue-time-stamps">
