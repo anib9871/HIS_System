@@ -19,8 +19,56 @@ if (his_is_lan_mode()) {
     require_once __DIR__ . '/config/master_db.php';
 }
 
+
 $error = '';
 
+function his_rate_file(string $username): string
+{
+    $ip = (string)($_SERVER['REMOTE_ADDR'] ?? '0.0.0.0');
+    $dir = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'his_rate';
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0700, true);
+    }
+    return $dir . DIRECTORY_SEPARATOR . hash('sha256', $ip . '|' . strtolower($username)) . '.json';
+}
+
+function his_rate_locked_seconds(string $username): int
+{
+    $f = his_rate_file($username);
+    if (!is_file($f)) {
+        return 0;
+    }
+    $data = json_decode((string)@file_get_contents($f), true);
+    if (!is_array($data)) {
+        return 0;
+    }
+    $lockedUntil = (int)($data['locked_until'] ?? 0);
+    $rem = $lockedUntil - time();
+    return $rem > 0 ? $rem : 0;
+}
+
+function his_rate_record_fail(string $username): void
+{
+    $f = his_rate_file($username);
+    $data = is_file($f) ? (json_decode((string)@file_get_contents($f), true) ?: []) : [];
+    $fails = (int)($data['fails'] ?? 0) + 1;
+    $lockedUntil = 0;
+    if ($fails >= 5) {
+        $lockedUntil = time() + 300; // 5-minute cooldown after 5 consecutive failures
+        $fails = 0;
+    }
+    @file_put_contents($f, json_encode(['fails' => $fails, 'locked_until' => $lockedUntil]));
+}
+
+function his_rate_clear(string $username): void
+{
+    @unlink(his_rate_file($username));
+}
+
+/**
+ * Select the first page this account is allowed to open after login.
+ * Full admins retain Dashboard as their landing page.
+ */
 function get_default_admin_page(bool $isFullAdmin, $menuAccess): string
 {
     if ($isFullAdmin) {
@@ -35,10 +83,12 @@ function get_default_admin_page(bool $isFullAdmin, $menuAccess): string
         $menuAccess = [];
     }
 
+    // Dashboard is the preferred landing page when explicitly permitted.
     if (in_array('dashboard', $menuAccess, true)) {
         return 'admin/dashboard.php';
     }
 
+    // Prefer clinical workspaces for staff; Doctor Desk comes first for doctors.
     $pageByPermission = [
         'opd_doctor' => 'admin/opd_doctor.php',
         'opd_appt' => 'admin/opd_appointments.php',
@@ -92,9 +142,15 @@ function get_default_admin_page(bool $isFullAdmin, $menuAccess): string
         }
     }
 
+    // No page permission was assigned. Do not send the user to a forbidden page.
     return 'admin/no-access.php';
 }
 
+/**
+ * Save an allotted center in the session when the account has one.
+ * Center information is optional: no center assignment means the topbar
+ * should not display a Center section.
+ */
 function set_login_center(PDO $pdo, array $account): void
 {
     unset($_SESSION['center_id'], $_SESSION['center_name']);
@@ -108,6 +164,7 @@ function set_login_center(PDO $pdo, array $account): void
             $stmt->execute([$centerId]);
             $centerName = trim((string)($stmt->fetchColumn() ?: ''));
         } catch (Throwable $e) {
+            // Center table/assignment may not be configured for this account.
             $centerName = '';
         }
     }
@@ -137,6 +194,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if ($username === '' || $password === '') {
         $error = "Please fill in both Username and Password!";
+    } elseif (($waitSec = his_rate_locked_seconds($username)) > 0) {
+        $error = "Too many failed attempts. Please try again in {$waitSec} seconds.";
     } elseif (his_is_lan_mode()) {
         try {
             $t_stmt = $tenant_pdo->prepare("
@@ -150,6 +209,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $t_user = $t_stmt->fetch(PDO::FETCH_ASSOC);
 
             if ($t_user && his_password_matches($password, (string)$t_user['password'])) {
+                his_rate_clear($username);
                 session_regenerate_id(true);
 
                 $lic = his_read_license();
@@ -183,6 +243,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 header("Location: " . $landingPage);
                 exit;
             } else {
+                his_rate_record_fail($username);
                 $error = "Invalid Username, Password or Inactive Account!";
             }
         } catch (PDOException $e) {
@@ -203,6 +264,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $user = $stmt->fetch(PDO::FETCH_ASSOC);
 
             if ($user && his_password_matches($password, (string)$user['password'])) {
+                his_rate_clear($username);
                 session_regenerate_id(true);
 
                 $_SESSION['user_id']        = $user['user_id'];
@@ -212,10 +274,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $_SESSION['role_name']      = $user['role_name'] ?? 'User';
                 $_SESSION['org_id']         = $user['org_id'] ?? null;
                 $_SESSION['org_name']       = $user['org_name'] ?? '';
-                $_SESSION['tenant_db_name'] = $user['db_name'] ?? (string)his_config('tenant_db', 'railway');
+                $_SESSION['tenant_db_name'] = $user['db_name'] ?? 'his_tenant_demo';
                 $_SESSION['menu_access']    = [];
-                $_SESSION['login_source']   = 'master';
+                $_SESSION['login_source']  = 'master';
 
+                // Master DB accounts (except Superadmin) are full Hospital Admins.
                 if ((int)$user['role_id'] === 1) {
                     $_SESSION['user_type'] = 'superadmin';
                     $_SESSION['is_admin'] = 1;
@@ -227,6 +290,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $_SESSION['user_type'] = 'admin';
                 $_SESSION['is_admin']  = 1;
 
+                // Resolve the center only if this master account has a center_id.
                 $tenantDbName = trim((string)($_SESSION['tenant_db_name'] ?? ''));
                 if ($tenantDbName !== '') {
                     try {
@@ -251,7 +315,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 exit;
             }
 
-            // 2. Check staff users in active Cloud tenant DBs
+            // 2. If not found in Master DB, check staff users in tenant DBs.
             $authenticated = false;
             $all_orgs = $master_pdo->query(
                 "SELECT org_id, org_name, db_name FROM master_organization WHERE status = 1"
@@ -284,6 +348,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $t_user = $t_stmt->fetch(PDO::FETCH_ASSOC);
 
                     if ($t_user && his_password_matches($password, (string)$t_user['password'])) {
+                        his_rate_clear($username);
                         session_regenerate_id(true);
 
                         $_SESSION['user_id']        = $t_user['user_id'];
@@ -297,7 +362,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $_SESSION['menu_access']    = $t_user['menu_access'] ?? [];
                         $_SESSION['is_admin']       = (int)($t_user['is_admin'] ?? 0);
                         $_SESSION['user_type']      = 'admin';
-                        $_SESSION['login_source']   = 'tenant';
+                        $_SESSION['login_source']  = 'tenant';
 
                         set_login_center($tenant_check_pdo, $t_user);
 
@@ -310,11 +375,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         exit;
                     }
                 } catch (Throwable $e) {
+                    // Continue checking the remaining active tenant databases.
                     continue;
                 }
             }
 
             if (!$authenticated) {
+                his_rate_record_fail($username);
                 $error = "Invalid Username, Password or Inactive Account!";
             }
         } catch (PDOException $e) {
@@ -340,10 +407,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     </style>
 </head>
 <body>
+
 <div class="login-card">
     <div class="card-header">
         <h4 class="m-0 fw-bold"><i class="bi bi-hospital-fill text-white me-2"></i>HIS Platform</h4>
-        <small class="text-white-50"><?= his_is_lan_mode() ? 'Hospital Local LAN Portal' : 'Enterprise Multi-Tenant Portal' ?></small>
+        <small class="text-white-50"><?= his_is_lan_mode() ? 'Hospital Local LAN Portal' : 'Cloud Super Admin &amp; Multi-Tenant Portal' ?></small>
     </div>
     <div class="p-4">
         <?php if (!empty($error)): ?>
@@ -363,5 +431,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         </form>
     </div>
 </div>
+
 </body>
 </html>
