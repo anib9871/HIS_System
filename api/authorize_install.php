@@ -114,6 +114,11 @@ try {
         (int)$row['install_id']
     ]);
 
+    $adminPasswordPlain = '';
+    if (!empty($row['admin_password_enc'])) {
+        $adminPasswordPlain = his_decrypt_password((string)$row['admin_password_enc']);
+    }
+
     echo json_encode([
         'ok' => true,
         'authorized' => true,
@@ -124,6 +129,9 @@ try {
         'hospital_code' => $row['hospital_code'],
         'expires_at' => $row['expires_at'],
         'auth_token' => $authToken,
+        'admin_fullname' => (string)($row['admin_fullname'] ?? 'Hospital Administrator'),
+        'admin_username' => (string)($row['admin_username'] ?? ''),
+        'admin_password' => $adminPasswordPlain,
         'verified_at' => date(DATE_ATOM),
     ]);
 } catch (Throwable $e) {
