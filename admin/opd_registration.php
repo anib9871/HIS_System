@@ -131,6 +131,11 @@ try {
         UPDATE opd_visits
         SET receipt_no = token_no
         WHERE receipt_no IS NULL
+          AND (
+              consultation_fee > 0
+              OR amount_paid > 0
+              OR UPPER(COALESCE(payment_mode, '')) LIKE '%FOLLOW%'
+          )
     ");
 
     $tenant_pdo->exec("
@@ -145,6 +150,7 @@ try {
     $tenant_pdo->exec("
         UPDATE opd_visits
         SET payment_status = CASE
+            WHEN consultation_fee <= 0 AND amount_paid <= 0 AND UPPER(COALESCE(payment_mode, '')) NOT LIKE '%FOLLOW%' THEN 3
             WHEN GREATEST(consultation_fee - discount_amount, 0) = 0 THEN 1
             WHEN amount_paid >= GREATEST(consultation_fee - discount_amount, 0) THEN 1
             WHEN amount_paid > 0 THEN 2
@@ -431,6 +437,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['register_patient'])) 
     if ($payable < 0) $payable = 0;
 
     $pay_mode   = trim($_POST['summary_payment_mode'] ?? '');
+    $billing_mode = (string)($_POST['billing_mode'] ?? 'regular');
     $post_edit_id  = (int)($_POST['post_edit_id'] ?? 0);
     $appointment_id = (int)($_POST['appointment_id'] ?? 0);
 
@@ -448,9 +455,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['register_patient'])) 
         $pay_breakdown = json_encode([
             'Cash' => ['amount' => $payable]
         ], JSON_UNESCAPED_UNICODE);
+    } elseif ($is_payment_unselected && $total_paid <= 0 && $billing_mode !== 'followup') {
+        $pay_mode = 'Unpaid (₹0)';
     }
 
-    if ($payable <= 0) $pay_status = 1;
+    if ($fee <= 0 && $billing_mode !== 'followup' && $total_paid <= 0) $pay_status = 3;
+    elseif ($payable <= 0) $pay_status = 1;
     elseif ($total_paid >= $payable) $pay_status = 1;
     elseif ($total_paid > 0) $pay_status = 2;
     else $pay_status = 3;
@@ -504,9 +514,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['register_patient'])) 
                 header("Location: opd_registration.php" . ($embedded_mode ? "?embedded=1&saved=1" : ""));
                 exit;
             } else {
-                // INSERT NEW REGISTRATION
+                // INSERT NEW REGISTRATION (or settle an unbilled queue placeholder visit)
                 $patient_id = 0;
                 $uhid = '';
+                $placeholder_visit_id = 0;
+                $placeholder_token_no = 0;
 
                 if ($appointment_id > 0) {
                     $appt_lock = $tenant_pdo->prepare("
@@ -522,12 +534,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['register_patient'])) 
                         throw new Exception("Appointment not found.");
                     }
 
-                    // One appointment can create at most one OPD visit/bill.
-                    $dupVisit = $tenant_pdo->prepare("SELECT visit_id, receipt_no FROM opd_visits WHERE org_id = ? AND center_id = ? AND appointment_id = ? LIMIT 1 FOR UPDATE");
+                    // Allow settling an unbilled queue placeholder created by Patient Present / Call In,
+                    // while still blocking duplicate bills for already billed appointments.
+                    $dupVisit = $tenant_pdo->prepare("
+                        SELECT visit_id, receipt_no, token_no, consultation_fee, discount_amount, amount_paid, payment_mode
+                        FROM opd_visits
+                        WHERE org_id = ? AND center_id = ? AND appointment_id = ?
+                        ORDER BY visit_id DESC LIMIT 1 FOR UPDATE
+                    ");
                     $dupVisit->execute([$org_id, $center_id, $appointment_id]);
                     $alreadyBilled = $dupVisit->fetch(PDO::FETCH_ASSOC);
                     if ($alreadyBilled) {
-                        throw new Exception("An OPD bill has already been created for this appointment (Receipt No: " . (string)($alreadyBilled['receipt_no'] ?? $alreadyBilled['visit_id']) . "). A duplicate bill was not created.");
+                        $isUnbilledPlaceholder = (
+                            (float)($alreadyBilled['consultation_fee'] ?? 0) <= 0 &&
+                            (float)($alreadyBilled['discount_amount'] ?? 0) <= 0 &&
+                            (float)($alreadyBilled['amount_paid'] ?? 0) <= 0 &&
+                            stripos((string)($alreadyBilled['payment_mode'] ?? ''), 'follow') === false
+                        );
+                        if (!$isUnbilledPlaceholder) {
+                            throw new Exception("An OPD bill has already been created for this appointment (Receipt No: " . (string)($alreadyBilled['receipt_no'] ?? $alreadyBilled['visit_id']) . "). A duplicate bill was not created.");
+                        }
+                        $placeholder_visit_id = (int)$alreadyBilled['visit_id'];
+                        $placeholder_token_no = (int)($alreadyBilled['token_no'] ?? 0);
                     }
 
                     if (!empty($appt_row['uhid'])) {
@@ -593,8 +621,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['register_patient'])) 
                 }
 
                 // Backward-compatible duplicate guard for bills created before appointment_id was added.
-                if ($appointment_id > 0 && isset($appt_row) && ($appt_row['status'] ?? '') === 'Checked In') {
-                    $legacyDup = $tenant_pdo->prepare("SELECT visit_id, receipt_no FROM opd_visits WHERE org_id = ? AND center_id = ? AND patient_id = ? AND doctor_id = ? AND visit_date = ? LIMIT 1 FOR UPDATE");
+                if ($placeholder_visit_id <= 0 && $appointment_id > 0 && isset($appt_row) && ($appt_row['status'] ?? '') === 'Checked In') {
+                    $legacyDup = $tenant_pdo->prepare("SELECT visit_id, receipt_no FROM opd_visits WHERE org_id = ? AND center_id = ? AND patient_id = ? AND doctor_id = ? AND visit_date = ? AND (consultation_fee > 0 OR amount_paid > 0 OR UPPER(COALESCE(payment_mode, '')) LIKE '%FOLLOW%') LIMIT 1 FOR UPDATE");
                     $legacyDup->execute([$org_id, $center_id, $patient_id, $doctor_id, $visit_date]);
                     $legacyExisting = $legacyDup->fetch(PDO::FETCH_ASSOC);
                     if ($legacyExisting) {
@@ -623,8 +651,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['register_patient'])) 
                     $pay_status = 1;
                 }
 
-                $next_token = 0;
-                if ($appointment_id > 0) {
+                $next_token = $placeholder_token_no;
+                if ($next_token <= 0 && $appointment_id > 0) {
                     $apptTokenStmt = $tenant_pdo->prepare("SELECT token_no FROM opd_appointments WHERE appointment_id = ? AND org_id = ? AND center_id = ? LIMIT 1");
                     $apptTokenStmt->execute([$appointment_id, $org_id, $center_id]);
                     $next_token = (int)$apptTokenStmt->fetchColumn();
@@ -656,19 +684,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['register_patient'])) 
                 $last_receipt_no = (int)$receipt_stmt->fetchColumn();
                 $next_receipt_no = $last_receipt_no + 1;
 
-                $v_stmt = $tenant_pdo->prepare("
-                    INSERT INTO opd_visits (
-                        org_id, center_id, patient_id, appointment_id, doctor_id, department_id, service_id,
-                        category_id, insurance_id, token_no, receipt_no, visit_date, payment_date,
-                        consultation_fee, discount_amount, discount_percent, remark,
-                        payment_mode, amount_paid, change_return, payment_breakdown, payment_status, status
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Waiting')
-                ");
+                if ($placeholder_visit_id > 0) {
+                    $v_stmt = $tenant_pdo->prepare("
+                        UPDATE opd_visits SET
+                            patient_id = ?, doctor_id = ?, department_id = ?, service_id = ?,
+                            category_id = ?, insurance_id = ?, token_no = ?, receipt_no = ?,
+                            visit_date = ?, payment_date = ?, consultation_fee = ?, discount_amount = ?,
+                            discount_percent = ?, remark = ?, payment_mode = ?, amount_paid = ?,
+                            change_return = ?, payment_breakdown = ?, payment_status = ?
+                        WHERE visit_id = ? AND org_id = ? AND center_id = ?
+                    ");
+                    $v_stmt->execute([$patient_id, $doctor_id, $department_id, $service_id, $category_id, $insurance_id, $next_token, $next_receipt_no, $visit_date, $payment_date, $fee, $discount, $discount_percent, $remark, $pay_mode, $total_paid, $change_ret, $pay_breakdown, $pay_status, $placeholder_visit_id, $org_id, $center_id]);
+                    $new_visit_id = $placeholder_visit_id;
+                } else {
+                    $v_stmt = $tenant_pdo->prepare("
+                        INSERT INTO opd_visits (
+                            org_id, center_id, patient_id, appointment_id, doctor_id, department_id, service_id,
+                            category_id, insurance_id, token_no, receipt_no, visit_date, payment_date,
+                            consultation_fee, discount_amount, discount_percent, remark,
+                            payment_mode, amount_paid, change_return, payment_breakdown, payment_status, status
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Waiting')
+                    ");
 
-                $v_stmt->execute([$org_id, $center_id, $patient_id, ($appointment_id > 0 ? $appointment_id : null), $doctor_id, $department_id, $service_id, $category_id, $insurance_id, $next_token, $next_receipt_no, $visit_date, $payment_date, $fee, $discount, $discount_percent, $remark, $pay_mode, $total_paid, $change_ret, $pay_breakdown, $pay_status]);
+                    $v_stmt->execute([$org_id, $center_id, $patient_id, ($appointment_id > 0 ? $appointment_id : null), $doctor_id, $department_id, $service_id, $category_id, $insurance_id, $next_token, $next_receipt_no, $visit_date, $payment_date, $fee, $discount, $discount_percent, $remark, $pay_mode, $total_paid, $change_ret, $pay_breakdown, $pay_status]);
 
-                // Record each payment mode as its own ledger row. The visit remains the bill master.
-                $new_visit_id = (int)$tenant_pdo->lastInsertId();
+                    // Record each payment mode as its own ledger row. The visit remains the bill master.
+                    $new_visit_id = (int)$tenant_pdo->lastInsertId();
+                }
                 if ($total_paid > 0 && !in_array(strtoupper($pay_mode), ['FOLLOW-UP - NO CHARGE', 'FOLLOWUP - NO CHARGE'], true)) {
                     $breakdownRows = json_decode($pay_breakdown, true);
                     if (!is_array($breakdownRows) || !$breakdownRows) {
@@ -690,11 +732,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['register_patient'])) 
                     }
                 }
 
-                audit_log_event($tenant_pdo, ['org_id'=>$org_id,'center_id'=>$center_id,'module_name'=>'OPD REGISTRATION','action_type'=>'INSERT','table_name'=>'opd_visits','record_id'=>$new_visit_id,'patient_id'=>$patient_id,'transaction_id'=>$new_visit_id,'reason'=>'New OPD registration and bill created','changes'=>[['field_name'=>'receipt_no','old_value'=>null,'new_value'=>$next_receipt_no],['field_name'=>'token_no','old_value'=>null,'new_value'=>$next_token],['field_name'=>'consultation_fee','old_value'=>null,'new_value'=>$fee],['field_name'=>'discount_amount','old_value'=>null,'new_value'=>$discount],['field_name'=>'amount_paid','old_value'=>null,'new_value'=>$total_paid]]]);
+                audit_log_event($tenant_pdo, ['org_id'=>$org_id,'center_id'=>$center_id,'module_name'=>'OPD REGISTRATION','action_type'=>($placeholder_visit_id > 0 ? 'UPDATE' : 'INSERT'),'table_name'=>'opd_visits','record_id'=>$new_visit_id,'patient_id'=>$patient_id,'transaction_id'=>$new_visit_id,'reason'=>($placeholder_visit_id > 0 ? 'OPD bill settled for queued visit' : 'New OPD registration and bill created'),'changes'=>[['field_name'=>'receipt_no','old_value'=>null,'new_value'=>$next_receipt_no],['field_name'=>'token_no','old_value'=>null,'new_value'=>$next_token],['field_name'=>'consultation_fee','old_value'=>null,'new_value'=>$fee],['field_name'=>'discount_amount','old_value'=>null,'new_value'=>$discount],['field_name'=>'amount_paid','old_value'=>null,'new_value'=>$total_paid]]]);
                 if ($appointment_id > 0) {
                     $tenant_pdo->prepare("
                         UPDATE opd_appointments
-                        SET status = 'Checked In', uhid = ?
+                        SET status = CASE WHEN status = 'Completed' THEN 'Completed' ELSE 'Checked In' END, uhid = ?
                         WHERE appointment_id = ? AND org_id = ? AND center_id = ?
                     ")->execute([$uhid, $appointment_id, $org_id, $center_id]);
                 }
@@ -1461,7 +1503,11 @@ body:has(.opd-payment-hero) .form-control:focus,body:has(.opd-payment-hero) .for
                                 <tr>
                                     <td class="ps-3">
                                         <div class="fw-bold fs-6 text-primary">T-<?= htmlspecialchars($tv['token_no']) ?></div>
-                                        <div class="text-success" style="font-size:0.68rem;">R-<?= htmlspecialchars($list_fy_formatted . '/' . str_pad((int)($tv['receipt_no'] ?? 0), 2, '0', STR_PAD_LEFT)) ?></div>
+                                        <?php if ((int)($tv['receipt_no'] ?? 0) > 0): ?>
+                                            <div class="text-success" style="font-size:0.68rem;">R-<?= htmlspecialchars($list_fy_formatted . '/' . str_pad((int)$tv['receipt_no'], 2, '0', STR_PAD_LEFT)) ?></div>
+                                        <?php else: ?>
+                                            <div class="text-danger fw-semibold" style="font-size:0.68rem;">UNBILLED</div>
+                                        <?php endif; ?>
                                     </td>
                                     <td>
                                         <div class="fw-semibold text-dark"><?= !empty($tv['visit_date']) ? date('d-m-Y', strtotime($tv['visit_date'])) : '' ?></div>
@@ -1496,7 +1542,10 @@ body:has(.opd-payment-hero) .form-control:focus,body:has(.opd-payment-hero) .for
                                     </td>
                                     <td class="text-center">
                                         <?php
-                                        $listStatusCode = (int)($tv['payment_status'] ?? 3);
+                                        $listFee = (float)($tv['consultation_fee'] ?? 0);
+                                        $listPaid = (float)($tv['amount_paid'] ?? 0);
+                                        $listFollowup = stripos((string)($tv['payment_mode'] ?? ''), 'follow') !== false;
+                                        $listStatusCode = ($listFee <= 0 && $listPaid <= 0 && !$listFollowup) ? 3 : (int)($tv['payment_status'] ?? 3);
                                         $listStatusLabel = $listStatusCode === 1 ? 'Paid' : ($listStatusCode === 2 ? 'Partial' : 'Not Paid');
                                         $listStatusClass = $listStatusCode === 1 ? 'bg-success-subtle text-success border-success' : ($listStatusCode === 2 ? 'bg-warning-subtle text-warning border-warning' : 'bg-danger-subtle text-danger border-danger');
                                         ?>
@@ -2893,8 +2942,9 @@ function buildReceiptHtml(data) {
     }
 
     let statusCodeNum = Number(data.statusCode);
+    const isZeroFollowup = String(data.mode || '').toUpperCase().includes('FOLLOW') || (fee > 0 && payable <= 0);
     if (![1,2,3].includes(statusCodeNum)) {
-        statusCodeNum = payable <= 0 ? 1 : (amountPaid >= payable ? 1 : (amountPaid > 0 ? 2 : 3));
+        statusCodeNum = (fee <= 0 && amountPaid <= 0 && !isZeroFollowup) ? 3 : (payable <= 0 ? 1 : (amountPaid >= payable ? 1 : (amountPaid > 0 ? 2 : 3)));
     }
     const statusLabel = statusCodeNum === 1 ? 'Paid' : (statusCodeNum === 2 ? 'Partial' : 'Not Paid');
 
