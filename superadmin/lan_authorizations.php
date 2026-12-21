@@ -34,6 +34,16 @@ function his_generate_license_key(): string
     return 'HIS-' . implode('-', $groups);
 }
 
+function his_generate_admin_pass(): string
+{
+    $chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789@#';
+    $p = 'His@';
+    for ($i = 0; $i < 6; $i++) {
+        $p .= $chars[random_int(0, strlen($chars) - 1)];
+    }
+    return $p;
+}
+
 // 1. Toggle Authorization (Authorize / Revoke)
 if (isset($_GET['toggle_auth'])) {
     $id = (int)$_GET['toggle_auth'];
@@ -50,7 +60,7 @@ if (isset($_GET['toggle_auth'])) {
     exit;
 }
 
-// 2. Reset Machine Lock (allows re-installing on new Server PC)
+// 2. Reset Machine Lock
 if (isset($_GET['reset_lock'])) {
     $id = (int)$_GET['reset_lock'];
     try {
@@ -69,39 +79,75 @@ if (isset($_GET['reset_lock'])) {
     exit;
 }
 
-// 3. Issue New LAN License Key
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'issue_key') {
-    $orgId          = (int)($_POST['org_id'] ?? 0);
-    $planId         = !empty($_POST['plan_id']) ? (int)$_POST['plan_id'] : null;
-    $maxActivations = max(1, (int)($_POST['max_activations'] ?? 1));
-    $expiresAt      = !empty($_POST['expires_at']) ? $_POST['expires_at'] : null;
-    $notes          = trim((string)($_POST['notes'] ?? ''));
+// 3. Issue New LAN License Key OR Update Admin Password
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $action = (string)($_POST['action'] ?? '');
 
-    if ($orgId <= 0) {
-        set_flash_err("Please select a Hospital / Organization.");
-    } else {
-        try {
-            if ($expiresAt === null && $planId !== null) {
-                $pStmt = $master_pdo->prepare("SELECT duration_days FROM subscription_plans WHERE plan_id = ?");
-                $pStmt->execute([$planId]);
-                $days = (int)($pStmt->fetchColumn() ?: 0);
-                if ($days > 0) {
-                    $expiresAt = date('Y-m-d', strtotime("+{$days} days"));
+    if ($action === 'issue_key') {
+        $orgId          = (int)($_POST['org_id'] ?? 0);
+        $planId         = !empty($_POST['plan_id']) ? (int)$_POST['plan_id'] : null;
+        $maxActivations = max(1, (int)($_POST['max_activations'] ?? 1));
+        $expiresAt      = !empty($_POST['expires_at']) ? $_POST['expires_at'] : null;
+        $adminFullname  = trim((string)($_POST['admin_fullname'] ?? '')) ?: 'Hospital Administrator';
+        $adminUsername  = trim((string)($_POST['admin_username'] ?? ''));
+        $adminPassword  = trim((string)($_POST['admin_password'] ?? ''));
+        $notes          = trim((string)($_POST['notes'] ?? ''));
+
+        if ($orgId <= 0) {
+            set_flash_err("Please select a Hospital / Organization.");
+        } else {
+            try {
+                if ($expiresAt === null && $planId !== null) {
+                    $pStmt = $master_pdo->prepare("SELECT duration_days FROM subscription_plans WHERE plan_id = ?");
+                    $pStmt->execute([$planId]);
+                    $days = (int)($pStmt->fetchColumn() ?: 0);
+                    if ($days > 0) {
+                        $expiresAt = date('Y-m-d', strtotime("+{$days} days"));
+                    }
                 }
-            }
-            $hospitalCode = his_generate_hospital_code($master_pdo, $orgId);
-            $licenseKey   = his_generate_license_key();
+                if ($adminUsername === '') {
+                    $oStmt = $master_pdo->prepare("SELECT org_name FROM master_organization WHERE org_id = ?");
+                    $oStmt->execute([$orgId]);
+                    $oName = (string)($oStmt->fetchColumn() ?: 'hosp');
+                    $adminUsername = 'admin_' . (substr(strtolower(preg_replace('/[^a-zA-Z0-9]/', '', $oName)), 0, 8) ?: 'hosp');
+                }
+                if ($adminPassword === '') {
+                    $adminPassword = his_generate_admin_pass();
+                }
 
-            $stmt = $master_pdo->prepare("
-                INSERT INTO lan_installations (org_id, hospital_code, license_key, plan_id, max_activations, expires_at, is_authorized, notes)
-                VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-            ");
-            $stmt->execute([$orgId, $hospitalCode, $licenseKey, $planId, $maxActivations, $expiresAt, $notes]);
-            set_flash_msg("Authorization issued! Hospital Code: {$hospitalCode} | License Key: {$licenseKey}");
-            header("Location: lan_authorizations.php");
-            exit;
-        } catch (PDOException $e) {
-            set_flash_err("Failed to issue key: " . $e->getMessage());
+                $hospitalCode = his_generate_hospital_code($master_pdo, $orgId);
+                $licenseKey   = his_generate_license_key();
+                $adminPassEnc = his_encrypt_password($adminPassword);
+
+                $stmt = $master_pdo->prepare("
+                    INSERT INTO lan_installations
+                    (org_id, hospital_code, license_key, plan_id, max_activations, admin_fullname, admin_username, admin_password_enc, expires_at, is_authorized, notes)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                ");
+                $stmt->execute([$orgId, $hospitalCode, $licenseKey, $planId, $maxActivations, $adminFullname, $adminUsername, $adminPassEnc, $expiresAt, $notes]);
+                set_flash_msg("Issued! Code: {$hospitalCode} | Key: {$licenseKey} | Admin: {$adminUsername} | Pass: {$adminPassword}");
+                header("Location: lan_authorizations.php");
+                exit;
+            } catch (PDOException $e) {
+                set_flash_err("Failed to issue key: " . $e->getMessage());
+            }
+        }
+    } elseif ($action === 'update_admin_creds') {
+        $installId = (int)($_POST['install_id'] ?? 0);
+        $newUser   = trim((string)($_POST['admin_username'] ?? ''));
+        $newPass   = trim((string)($_POST['admin_password'] ?? ''));
+        if ($installId <= 0 || $newUser === '' || $newPass === '') {
+            set_flash_err("Username and Password are required.");
+        } else {
+            try {
+                $stmt = $master_pdo->prepare("UPDATE lan_installations SET admin_username = ?, admin_password_enc = ? WHERE install_id = ?");
+                $stmt->execute([$newUser, his_encrypt_password($newPass), $installId]);
+                set_flash_msg("Admin credentials updated for installation #{$installId} ({$newUser} / {$newPass}).");
+                header("Location: lan_authorizations.php");
+                exit;
+            } catch (PDOException $e) {
+                set_flash_err("Update failed: " . $e->getMessage());
+            }
         }
     }
 }
@@ -127,7 +173,7 @@ require_once __DIR__ . '/layout_header.php';
     <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
         <div>
             <h4 class="fw-bold text-dark m-0">LAN Installation Authorizations</h4>
-            <small class="text-muted">Issue online License Keys for Hospital LAN Servers &amp; authorize or revoke installations</small>
+            <small class="text-muted">Issue License Keys + Hospital Admin Passwords &amp; authorize/revoke installations</small>
         </div>
         <div class="badge bg-primary-subtle text-primary border px-3 py-2">
             <i class="bi bi-cloud-check me-1"></i> Cloud API URL: <code class="ms-1"><?= htmlspecialchars($cloudBaseUrl) ?></code>
@@ -153,6 +199,21 @@ require_once __DIR__ . '/layout_header.php';
                                 </option>
                             <?php endforeach; ?>
                         </select>
+                    </div>
+
+                    <div class="p-2 bg-light rounded border mb-3">
+                        <div class="small fw-bold text-primary mb-2">Hospital Admin Login (Leave blank to auto-generate)</div>
+                        <div class="mb-2">
+                            <input type="text" name="admin_fullname" class="form-control form-control-sm" placeholder="Admin Full Name (default: Hospital Administrator)">
+                        </div>
+                        <div class="row g-2">
+                            <div class="col-6">
+                                <input type="text" name="admin_username" class="form-control form-control-sm" placeholder="Username">
+                            </div>
+                            <div class="col-6">
+                                <input type="text" name="admin_password" class="form-control form-control-sm" placeholder="Password">
+                            </div>
+                        </div>
                     </div>
 
                     <div class="mb-3">
@@ -201,7 +262,8 @@ require_once __DIR__ . '/layout_header.php';
                         <thead>
                             <tr>
                                 <th>Hospital</th>
-                                <th>Credentials (Code / Key)</th>
+                                <th>License Credentials</th>
+                                <th>Hospital Admin Login</th>
                                 <th>Activated Server</th>
                                 <th>Status</th>
                                 <th class="text-center">Actions</th>
@@ -209,9 +271,12 @@ require_once __DIR__ . '/layout_header.php';
                         </thead>
                         <tbody>
                             <?php if (empty($installations)): ?>
-                                <tr><td colspan="5" class="text-center text-muted py-4">No LAN authorizations issued yet.</td></tr>
+                                <tr><td colspan="6" class="text-center text-muted py-4">No LAN authorizations issued yet.</td></tr>
                             <?php else: ?>
-                                <?php foreach ($installations as $row): ?>
+                                <?php foreach ($installations as $row):
+                                    $plainPass = !empty($row['admin_password_enc']) ? his_decrypt_password((string)$row['admin_password_enc']) : '';
+                                    $adminUser = (string)($row['admin_username'] ?? '');
+                                ?>
                                     <tr>
                                         <td>
                                             <div class="fw-semibold text-primary"><?= htmlspecialchars($row['org_name']) ?></div>
@@ -223,6 +288,20 @@ require_once __DIR__ . '/layout_header.php';
                                         <td>
                                             <div><code><?= htmlspecialchars($row['hospital_code']) ?></code></div>
                                             <div><code class="text-dark fw-bold"><?= htmlspecialchars($row['license_key']) ?></code></div>
+                                        </td>
+                                        <td>
+                                            <?php if ($adminUser !== ''): ?>
+                                                <div class="small">User: <code><?= htmlspecialchars($adminUser) ?></code></div>
+                                                <div class="small d-flex align-items-center gap-1">
+                                                    <span>Pass:</span>
+                                                    <code id="pw_<?= (int)$row['install_id'] ?>" data-pass="<?= htmlspecialchars($plainPass, ENT_QUOTES) ?>">••••••</code>
+                                                    <button type="button" class="btn btn-link btn-sm p-0 text-secondary" title="Show/Hide Password" onclick="togglePass(<?= (int)$row['install_id'] ?>)">
+                                                        <i class="bi bi-eye"></i>
+                                                    </button>
+                                                </div>
+                                            <?php else: ?>
+                                                <span class="text-muted small">Created locally</span>
+                                            <?php endif; ?>
                                         </td>
                                         <td>
                                             <?php if (!empty($row['activated_at'])): ?>
@@ -240,9 +319,14 @@ require_once __DIR__ . '/layout_header.php';
                                         <td class="text-center">
                                             <div class="d-flex align-items-center justify-content-center gap-1">
                                                 <button type="button" class="btn btn-sm btn-outline-primary"
-                                                    title="Copy Setup Details"
-                                                    onclick="copyLanCreds('<?= htmlspecialchars($cloudBaseUrl, ENT_QUOTES) ?>','<?= htmlspecialchars($row['hospital_code'], ENT_QUOTES) ?>','<?= htmlspecialchars($row['license_key'], ENT_QUOTES) ?>')">
+                                                    title="Copy Setup & Admin Details"
+                                                    onclick="copyLanCreds('<?= htmlspecialchars($cloudBaseUrl, ENT_QUOTES) ?>','<?= htmlspecialchars($row['hospital_code'], ENT_QUOTES) ?>','<?= htmlspecialchars($row['license_key'], ENT_QUOTES) ?>','<?= htmlspecialchars($adminUser, ENT_QUOTES) ?>','<?= htmlspecialchars($plainPass, ENT_QUOTES) ?>')">
                                                     <i class="bi bi-clipboard"></i>
+                                                </button>
+                                                <button type="button" class="btn btn-sm btn-outline-warning"
+                                                    title="Edit/Set Hospital Admin Login"
+                                                    onclick="openCredModal(<?= (int)$row['install_id'] ?>, '<?= htmlspecialchars($adminUser, ENT_QUOTES) ?>', '<?= htmlspecialchars($plainPass, ENT_QUOTES) ?>')">
+                                                    <i class="bi bi-person-lock"></i>
                                                 </button>
                                                 <a href="lan_authorizations.php?toggle_auth=<?= (int)$row['install_id'] ?>&current=<?= (int)$row['is_authorized'] ?>"
                                                    class="btn btn-sm <?= (int)$row['is_authorized'] === 1 ? 'btn-outline-danger' : 'btn-outline-success' ?>"
@@ -270,12 +354,56 @@ require_once __DIR__ . '/layout_header.php';
     </div>
 </div>
 
+<!-- Modal to Update Admin Credentials -->
+<div class="modal fade" id="credModal" tabindex="-1">
+  <div class="modal-dialog modal-sm modal-dialog-centered">
+    <form method="POST" action="lan_authorizations.php" class="modal-content">
+      <div class="modal-header py-2">
+        <h6 class="modal-title fw-bold">Set Hospital Admin Login</h6>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" name="action" value="update_admin_creds">
+        <input type="hidden" name="install_id" id="credInstallId">
+        <div class="mb-2">
+          <label class="form-label small fw-semibold">Admin Username</label>
+          <input type="text" name="admin_username" id="credUser" class="form-control form-control-sm" required>
+        </div>
+        <div class="mb-2">
+          <label class="form-label small fw-semibold">Admin Password</label>
+          <input type="text" name="admin_password" id="credPass" class="form-control form-control-sm" required>
+        </div>
+      </div>
+      <div class="modal-footer py-2">
+        <button type="submit" class="btn btn-primary btn-sm w-100">Save Credentials</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <script>
-function copyLanCreds(url, code, key) {
-    const text = "Cloud URL: " + url + "\nHospital Code: " + code + "\nLicense Key: " + key;
+function togglePass(id) {
+    const el = document.getElementById('pw_' + id);
+    if (!el) return;
+    if (el.textContent === '••••••') {
+        el.textContent = el.getAttribute('data-pass') || '(empty)';
+    } else {
+        el.textContent = '••••••';
+    }
+}
+function copyLanCreds(url, code, key, user, pass) {
+    let text = "Cloud URL: " + url + "\nHospital Code: " + code + "\nLicense Key: " + key;
+    if (user) text += "\nHospital Admin Username: " + user;
+    if (pass) text += "\nHospital Admin Password: " + pass;
     navigator.clipboard.writeText(text).then(() => {
-        alert("Copied LAN Setup Details:\n\n" + text);
+        alert("Copied Setup & Admin Details:\n\n" + text);
     });
+}
+function openCredModal(id, user, pass) {
+    document.getElementById('credInstallId').value = id;
+    document.getElementById('credUser').value = user;
+    document.getElementById('credPass').value = pass;
+    new bootstrap.Modal(document.getElementById('credModal')).show();
 }
 </script>
 
