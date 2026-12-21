@@ -5,238 +5,170 @@ require_once __DIR__ . '/../config/master_db.php';
 require_once __DIR__ . '/../config/alerts.php';
 his_ensure_lan_installations_table($master_pdo);
 
-// ============================================================
-// 1. STATUS TOGGLE
-// ============================================================
+function his_org_random_password(): string
+{
+    $chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789@#';
+    $out = 'His@';
+    for ($i = 0; $i < 6; $i++) {
+        $out .= $chars[random_int(0, strlen($chars) - 1)];
+    }
+    return $out;
+}
+
+// 1. Status Toggle via URL
 if (isset($_GET['toggle_status'])) {
-    $toggle_id = (int) $_GET['toggle_status'];
-    $current   = (int) ($_GET['current'] ?? 1);
+    $toggle_id = (int)$_GET['toggle_status'];
+    $current   = (int)($_GET['current'] ?? 1);
     $new_st    = ($current === 1) ? 0 : 1;
 
     try {
-        $stmt = $master_pdo->prepare("
-            UPDATE master_organization
-            SET status = ?
-            WHERE org_id = ?
-        ");
+        $stmt = $master_pdo->prepare("UPDATE master_organization SET status = ? WHERE org_id = ?");
         $stmt->execute([$new_st, $toggle_id]);
         set_flash_msg("Organization status updated!");
     } catch (PDOException $e) {
         set_flash_err("Status update failed: " . $e->getMessage());
     }
-
     header("Location: master_organization.php");
     exit;
 }
 
-// ============================================================
-// 2. FETCH EDIT DATA
-// ============================================================
+// 2. Fetch Edit Data
 $edit_data = null;
 if (isset($_GET['edit'])) {
-    $edit_id = (int) $_GET['edit'];
-    $stmt = $master_pdo->prepare("
-        SELECT *
-        FROM master_organization
-        WHERE org_id = ?
-    ");
+    $edit_id = (int)$_GET['edit'];
+    $stmt = $master_pdo->prepare("SELECT * FROM master_organization WHERE org_id = ?");
     $stmt->execute([$edit_id]);
     $edit_data = $stmt->fetch();
 }
 
-// ============================================================
-// 3. FORM SUBMIT
-// ============================================================
+// 3. Form Submit (Save / Update)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
     $org_name     = trim($_POST['org_name'] ?? '');
-    $port         = (int) ($_POST['port'] ?? 3306);
+    $port         = (int)($_POST['port'] ?? 3306);
     $report_email = trim($_POST['report_email'] ?? '');
     $auto_report  = isset($_POST['auto_report']) ? 1 : 0;
     $report_time  = !empty($_POST['report_time']) ? $_POST['report_time'] : null;
-    $status       = isset($_POST['status']) ? (int) $_POST['status'] : 1;
+    $status       = isset($_POST['status']) ? (int)$_POST['status'] : 1;
 
     if (empty($org_name)) {
         set_flash_err("Organization Name bharna zaroori hai!");
     } else {
-        // ====================================================
-        // SAVE ORGANIZATION
-        // ====================================================
         if ($_POST['action'] === 'save_org') {
-            $deploy_mode = ($_POST['deploy_mode'] ?? 'lan') === 'cloud' ? 'cloud' : 'lan';
+            $deploy_mode   = ($_POST['deploy_mode'] ?? 'lan') === 'cloud' ? 'cloud' : 'lan';
+            $adminFullname = trim((string)($_POST['admin_fullname'] ?? '')) ?: 'Hospital Administrator';
+            $adminUsername = trim((string)($_POST['admin_username'] ?? ''));
+            $adminPassword = trim((string)($_POST['admin_password'] ?? ''));
 
             try {
-                // DB NAME GENERATE
-                $clean_name = strtolower(
-                    preg_replace('/[^a-zA-Z0-9]+/', '_', trim($org_name))
-                );
-                $clean_name = trim($clean_name, '_');
+                $clean_name = trim(strtolower(preg_replace('/[^a-zA-Z0-9]+/', '_', $org_name)), '_');
                 $db_name    = ($clean_name ?: 'hospital') . '_his';
 
-                // CHECK DUPLICATE DB NAME
-                $check_db = $master_pdo->prepare("
-                    SELECT COUNT(*)
-                    FROM master_organization
-                    WHERE db_name = ?
-                ");
+                $check_db = $master_pdo->prepare("SELECT COUNT(*) FROM master_organization WHERE db_name = ?");
                 $check_db->execute([$db_name]);
-                if ((int) $check_db->fetchColumn() > 0) {
+                if ((int)$check_db->fetchColumn() > 0) {
                     throw new Exception("Organization/database already exists: {$db_name}");
                 }
 
-                // 1. INSERT MASTER ORGANIZATION
+                if ($adminUsername === '') {
+                    $prefix = substr(strtolower(preg_replace('/[^a-zA-Z0-9]/', '', $org_name)), 0, 8) ?: 'hosp';
+                    $adminUsername = 'admin_' . $prefix;
+                }
+                if ($adminPassword === '') {
+                    $adminPassword = his_org_random_password();
+                }
+                $adminPasswordEnc = his_encrypt_password($adminPassword);
+
+                // 1. Insert into Central Master Organization
                 $stmt = $master_pdo->prepare("
-                    INSERT INTO master_organization
-                    (org_name, db_name, port, report_email, auto_report, report_time, status)
+                    INSERT INTO master_organization (org_name, db_name, port, report_email, auto_report, report_time, status)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                 ");
-                $stmt->execute([
-                    $org_name,
-                    $db_name,
-                    $port,
-                    $report_email,
-                    $auto_report,
-                    $report_time,
-                    $status
-                ]);
-                $new_org_id = (int) $master_pdo->lastInsertId();
+                $stmt->execute([$org_name, $db_name, $port, $report_email, $auto_report, $report_time, $status]);
+                $new_org_id = (int)$master_pdo->lastInsertId();
 
-                // 2. ISSUE LAN AUTHORIZATION KEY (HOSP-xxx + HIS-xxxx-xxxx-xxxx)
+                // 2. Always issue a LAN Installation Authorization Key + Superadmin-issued Admin Credentials
                 $hosp_code = sprintf('HOSP-%03d-%s', $new_org_id, strtoupper(bin2hex(random_bytes(2))));
                 $chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
                 $segs = [];
                 for ($g = 0; $g < 3; $g++) {
-                    $seg = '';
-                    for ($i = 0; $i < 4; $i++) {
-                        $seg .= $chars[random_int(0, strlen($chars) - 1)];
-                    }
-                    $segs[] = $seg;
+                    $s = '';
+                    for ($i = 0; $i < 4; $i++) $s .= $chars[random_int(0, strlen($chars) - 1)];
+                    $segs[] = $s;
                 }
                 $lic_key = 'HIS-' . implode('-', $segs);
 
                 $master_pdo->prepare("
                     INSERT INTO lan_installations
-                    (org_id, hospital_code, license_key, max_activations, is_authorized, notes)
-                    VALUES (?, ?, ?, 1, 1, ?)
+                    (org_id, hospital_code, license_key, max_activations, admin_fullname, admin_username, admin_password_enc, is_authorized, notes)
+                    VALUES (?, ?, ?, 1, ?, ?, ?, 1, ?)
                 ")->execute([
                     $new_org_id,
                     $hosp_code,
                     $lic_key,
+                    $adminFullname,
+                    $adminUsername,
+                    $adminPasswordEnc,
                     'Auto-generated on hospital registration'
                 ]);
 
                 if ($deploy_mode === 'cloud') {
-                    // 3. CREATE NEW TENANT DATABASE & CLONE FROM RAILWAY
-                    $master_pdo->exec("
-                        CREATE DATABASE IF NOT EXISTS `{$db_name}`
-                        DEFAULT CHARACTER SET utf8mb4
-                        COLLATE utf8mb4_unicode_ci
-                    ");
-
-                    $template_db = 'railway';
-                    $tables_stmt = $master_pdo->query("SHOW TABLES FROM `{$template_db}`");
-                    $tables = $tables_stmt->fetchAll(PDO::FETCH_COLUMN);
-
-                    if (empty($tables)) {
-                        throw new Exception("Template database '{$template_db}' me koi tables nahi mili.");
-                    }
+                    $master_pdo->exec("CREATE DATABASE IF NOT EXISTS `{$db_name}` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;");
+                    // Auto-detect Railway vs local template DB
+                    $hasRailwayDb = (int)$master_pdo->query("SELECT COUNT(*) FROM information_schema.schemata WHERE schema_name = 'railway'")->fetchColumn() > 0;
+                    $template_db = $hasRailwayDb ? 'railway' : 'his_tenant_demo';
+                    $tables = $master_pdo->query("SHOW TABLES FROM `{$template_db}`")->fetchAll(PDO::FETCH_COLUMN);
 
                     foreach ($tables as $table) {
                         $safe_table = str_replace('`', '``', $table);
-                        $master_pdo->exec("
-                            CREATE TABLE IF NOT EXISTS `{$db_name}`.`{$safe_table}`
-                            LIKE `{$template_db}`.`{$safe_table}`
-                        ");
+                        $master_pdo->exec("CREATE TABLE IF NOT EXISTS `{$db_name}`.`{$safe_table}` LIKE `{$template_db}`.`{$safe_table}`");
                     }
 
-                    $check_profile = $master_pdo->query("
-                        SELECT COUNT(*)
-                        FROM information_schema.tables
-                        WHERE table_schema = " . $master_pdo->quote($db_name) . "
-                        AND table_name = 'org_profile'
-                    ");
-                    if ((int) $check_profile->fetchColumn() > 0) {
-                        $stmt_prof = $master_pdo->prepare("
-                            INSERT INTO `{$db_name}`.`org_profile` (id, org_name, email, status)
-                            VALUES (1, ?, ?, 1)
-                            ON DUPLICATE KEY UPDATE org_name = VALUES(org_name), email = VALUES(email)
-                        ");
+                    $hasProf = (int)$master_pdo->query("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = " . $master_pdo->quote($db_name) . " AND table_name = 'org_profile'")->fetchColumn() > 0;
+                    if ($hasProf) {
+                        $stmt_prof = $master_pdo->prepare("INSERT INTO `{$db_name}`.`org_profile` (id, org_name, email, status) VALUES (1, ?, ?, 1) ON DUPLICATE KEY UPDATE org_name = VALUES(org_name)");
                         $stmt_prof->execute([$org_name, $report_email]);
                     }
 
-                    $check_roles = $master_pdo->query("
-                        SELECT COUNT(*)
-                        FROM information_schema.tables
-                        WHERE table_schema = " . $master_pdo->quote($db_name) . "
-                        AND table_name = 'tenant_roles'
-                    ");
-                    if ((int) $check_roles->fetchColumn() > 0) {
-                        $master_pdo->exec("
-                            INSERT INTO `{$db_name}`.`tenant_roles`
-                            SELECT * FROM `{$template_db}`.`tenant_roles`
-                            ON DUPLICATE KEY UPDATE role_name = VALUES(role_name)
-                        ");
+                    $hasRoles = (int)$master_pdo->query("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = " . $master_pdo->quote($db_name) . " AND table_name = 'tenant_roles'")->fetchColumn() > 0;
+                    if ($hasRoles) {
+                        $master_pdo->exec("INSERT INTO `{$db_name}`.`tenant_roles` SELECT * FROM `{$template_db}`.`tenant_roles` ON DUPLICATE KEY UPDATE role_name = VALUES(role_name)");
                     }
 
-                    $username_part  = substr(preg_replace('/[^a-zA-Z0-9]/', '', $org_name), 0, 6);
-                    $admin_username = 'admin_' . strtolower($username_part) . '@hospital.com';
-                    $all_menus      = json_encode([
-                        'dashboard', 'masters_org', 'masters_centers', 'masters_users',
-                        'opd_reg', 'opd_queue', 'opd_doctor', 'opd_billing'
-                    ]);
+                    $cloudUser = 'admin_' . substr(strtolower(preg_replace('/[^a-zA-Z0-9]/', '', $org_name)), 0, 6) . '@hospital.com';
+                    $all_menus = json_encode(['dashboard', 'masters_org', 'masters_centers', 'masters_users', 'opd_reg', 'opd_queue', 'opd_doctor', 'opd_billing']);
 
-                    $check_tenant_user = $master_pdo->query("
-                        SELECT COUNT(*)
-                        FROM information_schema.tables
-                        WHERE table_schema = " . $master_pdo->quote($db_name) . "
-                        AND table_name = 'tenant_users'
-                    ");
-                    if ((int) $check_tenant_user->fetchColumn() > 0) {
+                    $hasUsers = (int)$master_pdo->query("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = " . $master_pdo->quote($db_name) . " AND table_name = 'tenant_users'")->fetchColumn() > 0;
+                    if ($hasUsers) {
                         $stmt_usr = $master_pdo->prepare("
-                            INSERT INTO `{$db_name}`.`tenant_users`
-                            (center_id, role_id, fullname, username, password, menu_access, is_admin, status)
-                            VALUES (1, 1, 'Hospital Administrator', ?, '1234', ?, 1, 1)
+                            INSERT INTO `{$db_name}`.`tenant_users` (center_id, role_id, fullname, username, password, menu_access, is_admin, status)
+                            VALUES (1, 1, ?, ?, ?, ?, 1, 1)
                         ");
-                        $stmt_usr->execute([$admin_username, $all_menus]);
+                        $stmt_usr->execute([$adminFullname, $cloudUser, $adminPasswordEnc, $all_menus]);
                     }
 
-                    $stmt_master_user = $master_pdo->prepare("
+                    $master_pdo->prepare("
                         INSERT INTO user_credentials (org_id, role_id, username, password, status)
-                        VALUES (?, 2, ?, '1234', 1)
-                    ");
-                    $stmt_master_user->execute([$new_org_id, $admin_username]);
+                        VALUES (?, 2, ?, ?, 1)
+                    ")->execute([$new_org_id, $cloudUser, $adminPasswordEnc]);
 
-                    set_flash_msg(
-                        "Organization '{$org_name}' ban gayi (Cloud + LAN)! " .
-                        "LAN Code: {$hosp_code} | Key: {$lic_key} | " .
-                        "Cloud DB: '{$db_name}' | Admin: {$admin_username} | Pass: 1234"
-                    );
+                    set_flash_msg("Hospital '{$org_name}' registered (Cloud + LAN)! Code: {$hosp_code} | Key: {$lic_key} | Admin: {$adminUsername} / {$adminPassword}");
                 } else {
-                    set_flash_msg(
-                        "Hospital '{$org_name}' registered for LAN! " .
-                        "Hospital Code: {$hosp_code} | License Key: {$lic_key}"
-                    );
+                    set_flash_msg("Hospital '{$org_name}' registered for LAN! Code: {$hosp_code} | Key: {$lic_key} | Admin: {$adminUsername} | Pass: {$adminPassword}");
                 }
-
                 header("Location: master_organization.php");
                 exit;
             } catch (Exception $e) {
                 set_flash_err("Registration Error: " . $e->getMessage());
             }
-
-        // ========================================================
-        // UPDATE ORGANIZATION
-        // ========================================================
         } elseif ($_POST['action'] === 'update_org') {
-            $org_id = (int) $_POST['org_id'];
+            $org_id = (int)$_POST['org_id'];
             try {
                 $stmt = $master_pdo->prepare("
                     UPDATE master_organization
                     SET org_name = ?, port = ?, report_email = ?, auto_report = ?, report_time = ?, status = ?
                     WHERE org_id = ?
                 ");
-                $stmt->execute([
-                    $org_name, $port, $report_email, $auto_report, $report_time, $status, $org_id
-                ]);
+                $stmt->execute([$org_name, $port, $report_email, $auto_report, $report_time, $status, $org_id]);
                 set_flash_msg("Organization updated successfully!");
                 header("Location: master_organization.php");
                 exit;
@@ -247,15 +179,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
     }
 }
 
-// ============================================================
-// 4. FETCH ORGANIZATIONS
-// ============================================================
-$orgs = $master_pdo->query("
-    SELECT *
-    FROM master_organization
-    ORDER BY org_id DESC
-")->fetchAll();
-
+$orgs = $master_pdo->query("SELECT * FROM master_organization ORDER BY org_id DESC")->fetchAll();
 require_once __DIR__ . '/layout_header.php';
 ?>
 
@@ -268,7 +192,7 @@ require_once __DIR__ . '/layout_header.php';
 <div class="container-fluid p-0">
     <div class="mb-3">
         <h4 class="fw-bold text-dark m-0">Master Organization</h4>
-        <small class="text-muted">Register organizations for Hospital LAN or Cloud multi-tenant</small>
+        <small class="text-muted">Register hospitals &amp; issue LAN License + Hospital Admin login</small>
     </div>
 
     <div class="row g-4">
@@ -278,7 +202,6 @@ require_once __DIR__ . '/layout_header.php';
                     <i class="bi <?= $edit_data ? 'bi-pencil-square text-primary' : 'bi-building-add text-primary' ?> me-2"></i>
                     <?= $edit_data ? 'Edit Organization' : 'Add Organization' ?>
                 </h6>
-
                 <form method="POST" action="master_organization.php">
                     <input type="hidden" name="action" value="<?= $edit_data ? 'update_org' : 'save_org' ?>">
                     <?php if ($edit_data): ?>
@@ -287,9 +210,7 @@ require_once __DIR__ . '/layout_header.php';
 
                     <div class="mb-3">
                         <label class="form-label small fw-semibold">Organization Name *</label>
-                        <input type="text" name="org_name" class="form-control form-control-sm"
-                               value="<?= htmlspecialchars($edit_data['org_name'] ?? '') ?>"
-                               placeholder="e.g. Apollo Hospital" required>
+                        <input type="text" name="org_name" class="form-control form-control-sm" value="<?= htmlspecialchars($edit_data['org_name'] ?? '') ?>" placeholder="e.g. Apollo Hospital" required>
                     </div>
 
                     <?php if (!$edit_data): ?>
@@ -297,37 +218,46 @@ require_once __DIR__ . '/layout_header.php';
                         <label class="form-label small fw-semibold">Deployment Type *</label>
                         <select name="deploy_mode" class="form-select form-select-sm">
                             <option value="lan" selected>Hospital LAN Server (Issue License Key Only)</option>
-                            <option value="cloud">Cloud Multi-Tenant + LAN Key (Clone railway DB)</option>
+                            <option value="cloud">Cloud Multi-Tenant + LAN Key (Clone DB)</option>
                         </select>
-                        <small class="text-muted">LAN Server mode issues Hospital Code &amp; License Key without cloning a cloud DB.</small>
+                    </div>
+
+                    <div class="p-2 bg-light rounded border mb-3">
+                        <div class="small fw-bold text-primary mb-2"><i class="bi bi-person-lock me-1"></i>Hospital Admin Credentials (Optional - Auto if blank)</div>
+                        <div class="mb-2">
+                            <input type="text" name="admin_fullname" class="form-control form-control-sm" placeholder="Admin Full Name (default: Hospital Administrator)">
+                        </div>
+                        <div class="row g-2">
+                            <div class="col-6">
+                                <input type="text" name="admin_username" class="form-control form-control-sm" placeholder="Username (auto)">
+                            </div>
+                            <div class="col-6">
+                                <input type="text" name="admin_password" class="form-control form-control-sm" placeholder="Password (auto)">
+                            </div>
+                        </div>
                     </div>
                     <?php endif; ?>
 
                     <div class="mb-3">
                         <label class="form-label small fw-semibold">Port *</label>
-                        <input type="number" name="port" class="form-control form-control-sm"
-                               value="<?= htmlspecialchars($edit_data['port'] ?? 3306) ?>" required>
+                        <input type="number" name="port" class="form-control form-control-sm" value="<?= htmlspecialchars($edit_data['port'] ?? 3306) ?>" required>
                     </div>
 
                     <div class="mb-3">
                         <label class="form-label small fw-semibold">Report Email</label>
-                        <input type="email" name="report_email" class="form-control form-control-sm"
-                               value="<?= htmlspecialchars($edit_data['report_email'] ?? '') ?>"
-                               placeholder="reports@hospital.com">
+                        <input type="email" name="report_email" class="form-control form-control-sm" value="<?= htmlspecialchars($edit_data['report_email'] ?? '') ?>" placeholder="reports@hospital.com">
                     </div>
 
                     <div class="mb-3 d-flex align-items-center justify-content-between p-2 bg-light rounded border">
                         <label class="form-label small fw-semibold m-0">Auto Report Send</label>
                         <div class="form-check form-switch m-0">
-                            <input class="form-check-input" type="checkbox" name="auto_report" value="1"
-                                   <?= (!empty($edit_data['auto_report']) && (int)$edit_data['auto_report'] === 1) ? 'checked' : '' ?>>
+                            <input class="form-check-input" type="checkbox" name="auto_report" value="1" <?= (!empty($edit_data['auto_report']) && (int)$edit_data['auto_report'] === 1) ? 'checked' : '' ?>>
                         </div>
                     </div>
 
                     <div class="mb-3">
                         <label class="form-label small fw-semibold">Report Timing</label>
-                        <input type="time" name="report_time" class="form-control form-control-sm"
-                               value="<?= htmlspecialchars($edit_data['report_time'] ?? '') ?>">
+                        <input type="time" name="report_time" class="form-control form-control-sm" value="<?= htmlspecialchars($edit_data['report_time'] ?? '') ?>">
                     </div>
 
                     <div class="mb-4">
@@ -340,8 +270,7 @@ require_once __DIR__ . '/layout_header.php';
 
                     <div class="d-flex gap-2">
                         <button type="submit" class="btn btn-custom btn-sm flex-grow-1">
-                            <i class="bi <?= $edit_data ? 'bi-check-lg' : 'bi-save' ?> me-1"></i>
-                            <?= $edit_data ? 'Update' : 'Register &amp; Authorize' ?>
+                            <i class="bi <?= $edit_data ? 'bi-check-lg' : 'bi-save' ?> me-1"></i> <?= $edit_data ? 'Update' : 'Register &amp; Authorize' ?>
                         </button>
                         <?php if ($edit_data): ?>
                             <a href="master_organization.php" class="btn btn-light btn-sm border">Cancel</a>
@@ -359,7 +288,6 @@ require_once __DIR__ . '/layout_header.php';
                     <h6 class="fw-bold text-dark m-0"><i class="bi bi-list-task text-primary me-2"></i>Organization Directory</h6>
                     <input type="text" id="searchInput" class="form-control form-control-sm w-50" placeholder="Search organization...">
                 </div>
-
                 <div class="table-responsive">
                     <table class="table table-hover align-middle mb-0" id="orgTable">
                         <thead>
