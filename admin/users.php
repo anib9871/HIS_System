@@ -438,6 +438,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
 
                 try {
 
+                    $encPassword = his_encrypt_password($password);
                     $stmt = $tenant_pdo->prepare("
 
                         INSERT INTO tenant_users
@@ -448,7 +449,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 
                     ");
 
-                    $stmt->execute([$center_id, $role_id, ($selected_role_type === 'doctor' ? $doctor_id : null), $fullname, $username, $password, $mobile, $selected_menus, $is_admin, $status]);
+                    $stmt->execute([$center_id, $role_id, ($selected_role_type === 'doctor' ? $doctor_id : null), $fullname, $username, $encPassword, $mobile, $selected_menus, $is_admin, $status]);
 
                     $_SESSION['swal_success'] = "Staff user successfully ban gaya!";
 
@@ -472,6 +473,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 
                 if (!empty($password)) {
 
+                    $encPassword = his_encrypt_password($password);
                     $stmt = $tenant_pdo->prepare("
 
                         UPDATE tenant_users
@@ -482,7 +484,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 
                     ");
 
-                    $stmt->execute([$center_id, $role_id, ($selected_role_type === 'doctor' ? $doctor_id : null), $fullname, $username, $password, $mobile, $selected_menus, $is_admin, $status, $user_id]);
+                    $stmt->execute([$center_id, $role_id, ($selected_role_type === 'doctor' ? $doctor_id : null), $fullname, $username, $encPassword, $mobile, $selected_menus, $is_admin, $status, $user_id]);
 
                 } else {
 
@@ -803,7 +805,7 @@ require_once __DIR__ . '/layout_header.php';
                                         id="staffPassword"
 
                                         class="form-control"
-                                        value="<?= $edit_data ? htmlspecialchars($edit_data['password'] ?? '', ENT_QUOTES, 'UTF-8') : '' ?>"
+                                        value="<?= ($edit_data && !empty($_SESSION['is_admin']) && (int)$_SESSION['is_admin'] === 1) ? htmlspecialchars(his_decrypt_password((string)($edit_data['password'] ?? '')), ENT_QUOTES, 'UTF-8') : '' ?>"
 
                                         autocomplete="new-password"
 
