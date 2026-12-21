@@ -59,6 +59,29 @@ function his_github_get_latest(string $repo, string $branch): array
     ];
 }
 
+function his_recursive_delete_dir(string $dir): void
+{
+    if (!is_dir($dir)) {
+        return;
+    }
+    $items = @scandir($dir);
+    if (!is_array($items)) {
+        return;
+    }
+    foreach ($items as $item) {
+        if ($item === '.' || $item === '..') {
+            continue;
+        }
+        $path = $dir . DIRECTORY_SEPARATOR . $item;
+        if (is_dir($path) && !is_link($path)) {
+            his_recursive_delete_dir($path);
+        } else {
+            @unlink($path);
+        }
+    }
+    @rmdir($dir);
+}
+
 function his_recursive_copy_update(string $src, string $dst, array $skipTopLevel = []): void
 {
     $dir = opendir($src);
@@ -168,12 +191,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $sourceRoot = $folders[0] ?? $extractDir;
                         $appRoot = realpath(__DIR__ . '/..');
 
+                        $skipDirs = ['installer', 'database', '.git'];
+                        if (his_is_lan_mode()) {
+                            $skipDirs[] = 'superadmin';
+                        }
+
                         // 1. Backup existing code (outside web root)
                         $bakDir = $dataDir . '/backups/code_' . date('Ymd_His');
-                        his_recursive_copy_update($appRoot, $bakDir, ['installer', 'database', '.git']);
+                        his_recursive_copy_update($appRoot, $bakDir, $skipDirs);
 
-                        // 2. Apply updated code (preserve installer, database, setup)
-                        his_recursive_copy_update($sourceRoot, $appRoot, ['installer', 'database', '.git', 'setup']);
+                        // 2. Apply updated code (preserve installer, database, setup; never deploy superadmin on LAN)
+                        $applySkip = array_merge($skipDirs, ['setup']);
+                        his_recursive_copy_update($sourceRoot, $appRoot, $applySkip);
+                        if (his_is_lan_mode()) {
+                            his_recursive_delete_dir($appRoot . DIRECTORY_SEPARATOR . 'superadmin');
+                        }
                         if (is_file('C:/ProgramData/HIS/config.php')) {
                             @unlink($appRoot . '/config/local_config.php');
                         }
