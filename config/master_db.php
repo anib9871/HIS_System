@@ -22,25 +22,6 @@ if ($db_pass === false || $db_pass === '') {
     $db_pass = (string) his_config('db_pass', '');
 }
 
-// ============================================================
-// CHECK VARIABLES
-// ============================================================
-if (empty($db_host)) {
-    die("ERROR: MYSQLHOST is missing.");
-}
-if (empty($db_user)) {
-    die("ERROR: MYSQLUSER is missing.");
-}
-if ($db_pass === '') {
-    die("ERROR: MYSQLPASSWORD is missing.");
-}
-if (empty($db_name)) {
-    die("ERROR: MASTER_DB_NAME is missing.");
-}
-
-// ============================================================
-// CONNECT
-// ============================================================
 try {
     $master_pdo = new PDO(
         "mysql:host={$db_host};port={$db_port};dbname={$db_name};charset=utf8mb4",
@@ -53,14 +34,9 @@ try {
         ]
     );
 } catch (PDOException $e) {
-    die(
-        "<div style='font-family:Arial;padding:30px;background:#fff3f3;color:#b91c1c;min-height:100vh;'>
-            <h2>Master Database Connection Failed</h2>
-            <p><b>Database:</b> " . htmlspecialchars($db_name) . "</p>
-            <p><b>Host:</b> " . htmlspecialchars($db_host) . "</p>
-            <p><b>Error:</b><br>" . htmlspecialchars($e->getMessage()) . "</p>
-        </div>"
-    );
+    error_log('Master DB Connection Failed: ' . $e->getMessage());
+    http_response_code(503);
+    die("Master DB Connection Failed: " . htmlspecialchars($e->getMessage()));
 }
 
 if (!function_exists('his_ensure_lan_installations_table')) {
@@ -79,6 +55,9 @@ if (!function_exists('his_ensure_lan_installations_table')) {
                 `server_hostname` VARCHAR(150) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
                 `server_lan_ip` VARCHAR(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
                 `auth_token` VARCHAR(128) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+                `admin_fullname` VARCHAR(120) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+                `admin_username` VARCHAR(120) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+                `admin_password_enc` TEXT COLLATE utf8mb4_unicode_ci,
                 `expires_at` DATE DEFAULT NULL,
                 `is_authorized` TINYINT(1) NOT NULL DEFAULT 1,
                 `activated_at` DATETIME DEFAULT NULL,
@@ -92,5 +71,17 @@ if (!function_exists('his_ensure_lan_installations_table')) {
                 CONSTRAINT `fk_lan_installations_org` FOREIGN KEY (`org_id`) REFERENCES `master_organization` (`org_id`) ON DELETE CASCADE
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         ");
+
+        // Safe migration for existing Railway / local lan_installations tables
+        $cols = $pdo->query("SHOW COLUMNS FROM `lan_installations`")->fetchAll(PDO::FETCH_COLUMN);
+        if (!in_array('admin_fullname', $cols, true)) {
+            $pdo->exec("ALTER TABLE `lan_installations` ADD COLUMN `admin_fullname` VARCHAR(120) COLLATE utf8mb4_unicode_ci DEFAULT NULL AFTER `auth_token`");
+        }
+        if (!in_array('admin_username', $cols, true)) {
+            $pdo->exec("ALTER TABLE `lan_installations` ADD COLUMN `admin_username` VARCHAR(120) COLLATE utf8mb4_unicode_ci DEFAULT NULL AFTER `admin_fullname`");
+        }
+        if (!in_array('admin_password_enc', $cols, true)) {
+            $pdo->exec("ALTER TABLE `lan_installations` ADD COLUMN `admin_password_enc` TEXT COLLATE utf8mb4_unicode_ci AFTER `admin_username`");
+        }
     }
 }
