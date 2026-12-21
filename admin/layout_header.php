@@ -34,6 +34,10 @@ $ipd_pages = [
 ];
 $is_ipd_active = in_array($current_page, $ipd_pages);
 
+// Radiology Module
+$radiology_pages = ['radiology.php'];
+$is_radiology_active = in_array($current_page, $radiology_pages);
+
 // Facility & Infrastructure Master Check
 $facility_pages = [
     'master_buildings.php',
@@ -153,6 +157,7 @@ $master_keys = array_merge([
 
 $opd_keys = ['opd_appt', 'opd_reg', 'opd_queue', 'opd_doctor', 'opd_visit_list', 'opd_collection'];
 $ipd_keys = ['ipd_adm', 'ipd_doc', 'ipd_nurse', 'ipd_bill', 'ipd_discharge']; // NEW IPD KEYS
+$radiology_keys = ['radiology'];
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -1018,6 +1023,33 @@ $ipd_keys = ['ipd_adm', 'ipd_doc', 'ipd_nurse', 'ipd_bill', 'ipd_discharge']; //
                     <?php endif; ?>
                 </ul>
             </div>
+        </li>
+        <?php endif; ?>
+
+        <!-- 5. RADIOLOGY MODULE -->
+        <?php if (has_any_access($radiology_keys, $is_full_admin, $user_menus)): ?>
+        <li>
+            <a href="radiology.php"
+               class="sidebar-link <?= $is_radiology_active ? 'active' : '' ?>"
+               data-tooltip="Radiology">
+                <div class="link-inner">
+                    <i class="bi bi-radioactive text-info"></i>
+                    <span>Radiology</span>
+                </div>
+            </a>
+        </li>
+        <?php endif; ?>
+
+        <?php if ($is_full_admin && his_is_lan_mode()): ?>
+        <li>
+            <a href="system_update.php"
+               class="sidebar-link <?= ($current_page == 'system_update.php') ? 'active' : '' ?>"
+               data-tooltip="System Update">
+                <div class="link-inner">
+                    <i class="bi bi-cloud-arrow-down text-success"></i>
+                    <span>System Update</span>
+                </div>
+            </a>
         </li>
         <?php endif; ?>
 
