@@ -51,6 +51,7 @@ if (!defined('HIS_RUNTIME_CONFIG_LOADED')) {
         'MYSQL_HOST'     => 'db_host',
         'MYSQLPORT'      => 'db_port',
         'MYSQL_PORT'     => 'db_port',
+        'MASTER_DB_NAME' => 'master_db',
         'MYSQLDATABASE'  => 'master_db',
         'MYSQL_DATABASE' => 'master_db',
         'MYSQLUSER'      => 'db_user',
@@ -128,15 +129,74 @@ function his_read_license(): array
     return is_array($decoded) ? $decoded : [];
 }
 
+function his_encrypt_password(string $plain): string
+{
+    if ($plain === '') {
+        return '';
+    }
+    if (!function_exists('openssl_encrypt')) {
+        return $plain;
+    }
+    $key = hash('sha256', his_app_secret(), true);
+    $iv  = random_bytes(12);
+    $tag = '';
+    $cipher = openssl_encrypt($plain, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
+    if ($cipher === false || $tag === '') {
+        return $plain;
+    }
+    return 'enc:v1:' . base64_encode($iv . $tag . $cipher);
+}
+
+function his_decrypt_password(string $stored): string
+{
+    if ($stored === '') {
+        return '';
+    }
+    if (preg_match('/^\$(2y|2a|2b|argon2i|argon2id)\$/', $stored)) {
+        return '';
+    }
+    if (strpos($stored, 'enc:v1:') !== 0) {
+        return $stored;
+    }
+    if (!function_exists('openssl_decrypt')) {
+        return '';
+    }
+    $raw = base64_decode(substr($stored, 7), true);
+    if ($raw === false || strlen($raw) <= 28) {
+        return '';
+    }
+    $iv     = substr($raw, 0, 12);
+    $tag    = substr($raw, 12, 16);
+    $cipher = substr($raw, 28);
+    $key    = hash('sha256', his_app_secret(), true);
+    $plain  = openssl_decrypt($cipher, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
+    return $plain === false ? '' : $plain;
+}
+
 function his_password_matches(string $plain, string $stored): bool
 {
     if ($stored === '') {
         return false;
     }
+    if (strpos($stored, 'enc:v1:') === 0) {
+        $decrypted = his_decrypt_password($stored);
+        return $decrypted !== '' && hash_equals($decrypted, $plain);
+    }
     if (preg_match('/^\$(2y|2a|2b|argon2i|argon2id)\$/', $stored)) {
         return password_verify($plain, $stored);
     }
     return hash_equals($stored, $plain);
+}
+
+function his_is_server_pc(): bool
+{
+    $remote = (string)($_SERVER['REMOTE_ADDR'] ?? '');
+    $server = (string)($_SERVER['SERVER_ADDR'] ?? '');
+    $allowed = ['127.0.0.1', '::1', 'localhost'];
+    if ($server !== '') {
+        $allowed[] = $server;
+    }
+    return in_array($remote, $allowed, true);
 }
 
 function his_base_url(): string
