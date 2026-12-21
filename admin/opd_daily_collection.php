@@ -4,6 +4,7 @@
 date_default_timezone_set('Asia/Kolkata');
 $page_title = 'Daily OPD Collection';
 require_once __DIR__ . '/../config/tenant_db.php';
+require_once __DIR__ . '/../config/audit_helper.php';
 $org_id = (int)($_SESSION['org_id'] ?? 1);
 $center_id = (int)($_SESSION['center_id'] ?? 1);
 $today = date('Y-m-d');
@@ -73,7 +74,7 @@ if ($_SERVER['REQUEST_METHOD']==='POST' && isset($_POST['save_transaction'])) {
  try {
   if ($visit_id<=0 || !$d || $d->format('Y-m-d')!==$date || $amount<=0 || !in_array($mode,['Cash','UPI','Card','Net Banking'],true)) throw new Exception('Valid visit, date, payment mode and amount are required.');
   $tenant_pdo->beginTransaction();
-  $lock=$tenant_pdo->prepare("SELECT visit_id,consultation_fee,discount_amount,receipt_no FROM opd_visits WHERE visit_id=? AND org_id=? AND center_id=? FOR UPDATE");
+  $lock=$tenant_pdo->prepare("SELECT visit_id,patient_id,consultation_fee,discount_amount,payment_mode,receipt_no FROM opd_visits WHERE visit_id=? AND org_id=? AND center_id=? FOR UPDATE");
   $lock->execute([$visit_id,$org_id,$center_id]); $visit=$lock->fetch(PDO::FETCH_ASSOC);
   if (!$visit) throw new Exception('OPD bill not found for this branch.');
   $sum=$tenant_pdo->prepare("SELECT COALESCE(SUM(CASE WHEN transaction_type='PAYMENT' THEN amount WHEN transaction_type='REFUND' THEN -amount ELSE 0 END),0) FROM opd_payment_transactions WHERE org_id=? AND center_id=? AND source_type='OPD' AND source_id=? AND status='ACTIVE'");
@@ -83,9 +84,12 @@ if ($_SERVER['REQUEST_METHOD']==='POST' && isset($_POST['save_transaction'])) {
   $ins->execute([$org_id,$center_id,$visit_id,$type,$date,$mode,$amount,($ref?:null),($remarks?:null),(int)($_SESSION['user_id'] ?? 0) ?: null]);
   $netAfter=$netBefore+($type==='PAYMENT'?$amount:-$amount);
   $payable=max(0,(float)$visit['consultation_fee']-(float)$visit['discount_amount']);
-  $status=($payable<=0 || $netAfter >= $payable)?1:($netAfter>0?2:3);
+  $isZeroFollowup=(stripos((string)($visit['payment_mode']??''),'follow')!==false || ((float)$visit['consultation_fee']>0 && $payable<=0));
+  $status=((($payable<=0 && $isZeroFollowup) || ($payable>0 && $netAfter >= $payable))?1:($netAfter>0?2:3));
   $tenant_pdo->prepare("UPDATE opd_visits SET amount_paid=?,payment_status=? WHERE visit_id=? AND org_id=? AND center_id=?")
    ->execute([max(0,$netAfter),$status,$visit_id,$org_id,$center_id]);
+  $transactionId=(int)$tenant_pdo->lastInsertId();
+  audit_log_event($tenant_pdo, ['org_id'=>$org_id,'center_id'=>$center_id,'module_name'=>'OPD COLLECTION','action_type'=>'INSERT','table_name'=>'opd_payment_transactions','record_id'=>$transactionId,'patient_id'=>(int)$visit['patient_id'],'transaction_id'=>$transactionId,'reason'=>($type==='REFUND'?'OPD refund recorded':'OPD payment recorded').($remarks!==''?': '.$remarks:''),'changes'=>[['field_name'=>'transaction_type','old_value'=>null,'new_value'=>$type],['field_name'=>'amount','old_value'=>null,'new_value'=>$amount],['field_name'=>'payment_mode','old_value'=>null,'new_value'=>$mode],['field_name'=>'payment_date','old_value'=>null,'new_value'=>$date]]]);
   $tenant_pdo->commit();
   $msg=$type==='REFUND'?'Refund entry saved.':'Payment entry saved.';
  } catch(Throwable $e) { if($tenant_pdo->inTransaction()) $tenant_pdo->rollBack(); $err=$e->getMessage(); }
