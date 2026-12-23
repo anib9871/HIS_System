@@ -366,6 +366,10 @@ $edit_data = null;
 
 $user_assigned_menus = [];
 
+$isCurrentFullAdmin = !empty($_SESSION['is_admin']) && (int)$_SESSION['is_admin'] === 1;
+$editPassPlain = '';
+$editPassNeedsReset = false;
+
 if (isset($_GET['edit'])) {
 
     $edit_id = (int)$_GET['edit'];
@@ -380,6 +384,12 @@ if (isset($_GET['edit'])) {
 
         $user_assigned_menus = json_decode($edit_data['menu_access'], true) ?: [];
 
+    }
+
+    if ($edit_data && $isCurrentFullAdmin) {
+        $editStoredPass = (string)($edit_data['password'] ?? '');
+        $editPassPlain = his_decrypt_password($editStoredPass);
+        $editPassNeedsReset = ($editStoredPass !== '' && $editPassPlain === '');
     }
 
 }
@@ -560,7 +570,7 @@ require_once __DIR__ . '/layout_header.php';
 
 <!-- SweetAlert2 CDN -->
 
-<script src="https\://cdn.jsdelivr.net/npm/sweetalert2\@11"></script>
+<script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
 
 <style>
 
@@ -604,7 +614,7 @@ require_once __DIR__ . '/layout_header.php';
 
     border-bottom: 1px solid transparent;
 
-    transition: *background* 0.2s;
+    transition: background 0.2s;
 
 }
 
@@ -796,16 +806,17 @@ require_once __DIR__ . '/layout_header.php';
 
                                 <div class="input-group input-group-sm">
 
+                                    <?php $showPlainOnEdit = ($edit_data && $isCurrentFullAdmin && $editPassPlain !== ''); ?>
                                     <input
 
-                                        type="password"
+                                        type="<?= $showPlainOnEdit ? 'text' : 'password' ?>"
 
                                         name="password"
 
                                         id="staffPassword"
 
                                         class="form-control"
-                                        value="<?= ($edit_data && !empty($_SESSION['is_admin']) && (int)$_SESSION['is_admin'] === 1) ? htmlspecialchars(his_decrypt_password((string)($edit_data['password'] ?? '')), ENT_QUOTES, 'UTF-8') : '' ?>"
+                                        value="<?= $showPlainOnEdit ? htmlspecialchars($editPassPlain, ENT_QUOTES, 'UTF-8') : '' ?>"
 
                                         autocomplete="new-password"
 
@@ -825,17 +836,22 @@ require_once __DIR__ . '/layout_header.php';
 
                                         onclick="toggleStaffPasswordVisibility()"
 
-                                        aria-label="Show password"
+                                        aria-label="<?= $showPlainOnEdit ? 'Hide password' : 'Show password' ?>"
 
-                                        title="Show password"
+                                        title="<?= $showPlainOnEdit ? 'Hide password' : 'Show password' ?>"
 
                                     >
 
-                                        <i class="bi bi-eye" id="staffPasswordEyeIcon"></i>
+                                        <i class="bi <?= $showPlainOnEdit ? 'bi-eye-slash' : 'bi-eye' ?>" id="staffPasswordEyeIcon"></i>
 
                                     </button>
 
                                 </div>
+                                <?php if ($editPassNeedsReset): ?>
+                                    <div class="text-warning-emphasis mt-1" style="font-size: 0.72rem;">
+                                        <i class="bi bi-info-circle me-1"></i>Old 1-way hashed password — naya password save karein (ya user 1 baar login kare) tab yeh edit par dikhne lagega.
+                                    </div>
+                                <?php endif; ?>
 
                             </div>
 
@@ -1061,6 +1077,8 @@ require_once __DIR__ . '/layout_header.php';
 
                                 <th>Role & Branch</th>
 
+                                <?php if ($isCurrentFullAdmin): ?><th>Password</th><?php endif; ?>
+
                                 <th>Assigned Sub-Menus</th>
 
                                 <th>Status</th>
@@ -1075,7 +1093,7 @@ require_once __DIR__ . '/layout_header.php';
 
                             <?php if (empty($users)): ?>
 
-                                <tr><td colspan="5" class="text-center text-muted py-4">No staff users created yet.</td></tr>
+                                <tr><td colspan="<?= $isCurrentFullAdmin ? 6 : 5 ?>" class="text-center text-muted py-4">No staff users created yet.</td></tr>
 
                             <?php else: ?>
 
@@ -1084,6 +1102,8 @@ require_once __DIR__ . '/layout_header.php';
                                     <?php
 
                                         $u_menus = json_decode($u['menu_access'] ?? '[]', true) ?: [];
+
+                                        $dirPlainPass = $isCurrentFullAdmin ? his_decrypt_password((string)($u['password'] ?? '')) : '';
 
                                     ?>
 
@@ -1104,6 +1124,21 @@ require_once __DIR__ . '/layout_header.php';
                                             <div class="small text-muted mt-1"><?= htmlspecialchars($u['center_name'] ?? 'Main') ?></div>
 
                                         </td>
+
+                                        <?php if ($isCurrentFullAdmin): ?>
+                                        <td>
+                                            <?php if ($dirPlainPass !== ''): ?>
+                                                <div class="d-inline-flex align-items-center gap-1">
+                                                    <code id="dir_pw_<?= (int)$u['user_id'] ?>" data-pass="<?= htmlspecialchars($dirPlainPass, ENT_QUOTES, 'UTF-8') ?>">••••••</code>
+                                                    <button type="button" class="btn btn-link btn-sm p-0 text-secondary" title="Show/Hide Password" onclick="toggleDirPassword(<?= (int)$u['user_id'] ?>, this)">
+                                                        <i class="bi bi-eye"></i>
+                                                    </button>
+                                                </div>
+                                            <?php else: ?>
+                                                <span class="badge bg-warning-subtle text-warning-emphasis border" style="font-size:0.68rem;">Old Hash</span>
+                                            <?php endif; ?>
+                                        </td>
+                                        <?php endif; ?>
 
                                         <td>
 
@@ -1352,6 +1387,19 @@ window.addEventListener('DOMContentLoaded', () => {
     }
 
 });
+
+function toggleDirPassword(uid, btn) {
+    const el = document.getElementById('dir_pw_' + uid);
+    if (!el) return;
+    const icon = btn ? btn.querySelector('i') : null;
+    if (el.textContent === '••••••') {
+        el.textContent = el.getAttribute('data-pass') || '';
+        if (icon) { icon.classList.remove('bi-eye'); icon.classList.add('bi-eye-slash'); }
+    } else {
+        el.textContent = '••••••';
+        if (icon) { icon.classList.remove('bi-eye-slash'); icon.classList.add('bi-eye'); }
+    }
+}
 
 function toggleStaffPasswordVisibility() {
 
