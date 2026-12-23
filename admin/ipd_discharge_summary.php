@@ -344,7 +344,7 @@ input[type="date"], textarea { text-transform: none; }
                             <div class="small text-dark fw-bold mb-1" style="font-size:10px;">DR. <?= htmlspecialchars(strtoupper($selected['doctor_name'])) ?></div>
                             
                             <?php if($summary_data): ?>
-                                <button class="btn btn-dark btn-sm fw-bold mt-1 print-hide" style="font-size:10px; padding:4px 10px;" onclick="window.print()"><i class="bi bi-printer me-1"></i> PRINT PARCHA</button>
+                                <button class="btn btn-dark btn-sm fw-bold mt-1 print-hide" style="font-size:10px; padding:4px 10px;" onclick="window.print()"><i class="bi bi-printer me-1"></i> PRINT SUMMARY</button>
                             <?php endif; ?>
                         </div>
                     </div>
