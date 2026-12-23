@@ -51,7 +51,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
     $status       = isset($_POST['status']) ? (int)$_POST['status'] : 1;
 
     if (empty($org_name)) {
-        set_flash_err("Organization Name bharna zaroori hai!");
+        set_flash_err("Organization Name is required!");
     } else {
         if ($_POST['action'] === 'save_org') {
             $deploy_mode   = ($_POST['deploy_mode'] ?? 'lan') === 'cloud' ? 'cloud' : 'lan';
