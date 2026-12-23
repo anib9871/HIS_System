@@ -328,3 +328,4 @@ require_once __DIR__ . '/layout_header.php';
 </script>
 <?php endif; ?>
 </div>
+<?php require_once __DIR__ . '/layout_footer.php'; ?>
