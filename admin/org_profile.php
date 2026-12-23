@@ -223,10 +223,7 @@ require_once __DIR__ . '/layout_header.php';
                         </div>
                         
                         <div class="col-md-3">
-                            <label class="form-label small fw-semibold text-secondary mb-1">
-                                City
-                                <span id="selectedCityIdBadge" class="badge bg-light text-secondary border ms-1" style="font-size: 0.65rem; display: none;"></span>
-                            </label>
+                            <label class="form-label small fw-semibold text-secondary mb-1">City</label>
                             <select name="city_id" id="city_id" class="form-select form-select-sm">
                                 <option value="">-- Select City --</option>
                             </select>
@@ -297,18 +294,6 @@ const stateSelect = document.getElementById('state_id');
 const citySelect = document.getElementById('city_id');
 const preSelectedCityId = "<?= $org['city_id'] ?? '' ?>";
 
-function updateSelectedCityIdBadge() {
-    const badge = document.getElementById('selectedCityIdBadge');
-    if (!badge || !citySelect) return;
-    if (citySelect.value) {
-        badge.textContent = 'ID: ' + citySelect.value;
-        badge.style.display = 'inline-block';
-    } else {
-        badge.textContent = '';
-        badge.style.display = 'none';
-    }
-}
-
 function loadCities() {
     const selectedStateId = stateSelect.value;
     
@@ -331,12 +316,10 @@ function loadCities() {
             citySelect.appendChild(option);
         });
     }
-    updateSelectedCityIdBadge();
 }
 
 // Event listener
 stateSelect.addEventListener('change', loadCities);
-citySelect.addEventListener('change', updateSelectedCityIdBadge);
 
 // Call on page load to pre-fill cities if state is already selected
 document.addEventListener('DOMContentLoaded', loadCities);
