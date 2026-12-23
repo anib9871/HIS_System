@@ -2,7 +2,7 @@
 // admin/master_blocks.php
 require_once __DIR__ . '/../config/tenant_db.php';
 
-// Session start karein agar nahi hai
+// Start session if not already started
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
@@ -26,30 +26,73 @@ if (isset($_GET['check_name'])) {
     exit;
 }
 
-// Save / Update
+// Save / Update (supports comma-separated multiple blocks while keeping selected Building)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_block'])) {
     $building_id = (int)($_POST['building_id'] ?? 0);
-    // FULL CAPITALIZATION - Text hamesha uppercase mein save hoga
-    $block_name  = strtoupper(trim($_POST['block_name'] ?? ''));
+    $rawName     = (string)($_POST['block_name'] ?? '');
     $status      = isset($_POST['status']) ? 1 : 0;
     $edit_id     = (int)($_POST['edit_id'] ?? 0);
 
-    if ($building_id === 0 || empty($block_name)) {$_SESSION['swal_error'] = "Building and Block Name are required.";
+    $blockNames = [];
+    $parts = ($edit_id > 0) ? [$rawName] : explode(',', $rawName);
+    foreach ($parts as $part) {
+        // FULL CAPITALIZATION - Text will always be saved in uppercase
+        $clean = strtoupper(trim((string)$part));
+        if ($clean !== '' && !in_array($clean, $blockNames, true)) {
+            $blockNames[] = $clean;
+        }
+    }
+
+    if ($building_id === 0 || empty($blockNames)) {
+        $_SESSION['swal_error'] = "Building and at least one Block Name are required.";
     } else {
         try {
             if ($edit_id > 0) {
-                $stmt =$tenant_pdo->prepare("UPDATE master_blocks SET building_id = ?, block_name = ?, status = ? WHERE id = ? AND org_id = ? AND center_id = ?");
-                $stmt->execute([$building_id, $block_name,$status, $edit_id,$org_id, $center_id]);$_SESSION['swal_success'] = "Block updated successfully.";
+                $singleName = $blockNames[0];
+                $dup = $tenant_pdo->prepare("SELECT COUNT(*) FROM master_blocks WHERE block_name = ? AND building_id = ? AND org_id = ? AND center_id = ? AND id != ?");
+                $dup->execute([$singleName, $building_id, $org_id, $center_id, $edit_id]);
+                if ((int)$dup->fetchColumn() > 0) {
+                    $_SESSION['swal_error'] = "Block '{$singleName}' already exists in the selected building!";
+                } else {
+                    $stmt = $tenant_pdo->prepare("UPDATE master_blocks SET building_id = ?, block_name = ?, status = ? WHERE id = ? AND org_id = ? AND center_id = ?");
+                    $stmt->execute([$building_id, $singleName, $status, $edit_id, $org_id, $center_id]);
+                    $_SESSION['swal_success'] = "Block updated successfully.";
+                }
             } else {
-                $stmt =$tenant_pdo->prepare("INSERT INTO master_blocks (org_id, center_id, building_id, block_name, status) VALUES (?, ?, ?, ?, ?)");
-                $stmt->execute([$org_id,$center_id, $building_id,$block_name, $status]);$_SESSION['swal_success'] = "Block added successfully.";
+                $added = 0;
+                $skipped = 0;
+                $dupChk = $tenant_pdo->prepare("SELECT COUNT(*) FROM master_blocks WHERE block_name = ? AND building_id = ? AND org_id = ? AND center_id = ?");
+                $insStmt = $tenant_pdo->prepare("INSERT INTO master_blocks (org_id, center_id, building_id, block_name, status) VALUES (?, ?, ?, ?, ?)");
+
+                foreach ($blockNames as $bname) {
+                    $dupChk->execute([$bname, $building_id, $org_id, $center_id]);
+                    if ((int)$dupChk->fetchColumn() > 0) {
+                        $skipped++;
+                        continue;
+                    }
+                    $insStmt->execute([$org_id, $center_id, $building_id, $bname, $status]);
+                    $added++;
+                }
+
+                if ($added > 0) {
+                    $msg = $added === 1 ? "Block added successfully." : "{$added} blocks added successfully.";
+                    if ($skipped > 0) {
+                        $msg .= " ({$skipped} duplicate skipped.)";
+                    }
+                    $_SESSION['swal_success'] = $msg;
+                } else {
+                    $_SESSION['swal_error'] = "All entered block(s) already exist in the selected building!";
+                }
             }
-            header("Location: master_blocks.php");
+            header("Location: master_blocks.php?b_id=" . $building_id);
             exit;
-        } catch (PDOException $e) {$_SESSION['swal_error'] = "Database Error: " . $e->getMessage();
+        } catch (PDOException $e) {
+            $_SESSION['swal_error'] = "Database Error: " . $e->getMessage();
         }
     }
 }
+
+$keep_building_id = (int)($_GET['b_id'] ?? 0);
 
 // Toggle Status
 if (isset($_GET['toggle_status'])) {
@@ -95,18 +138,19 @@ require_once __DIR__ . '/layout_header.php';
                     <div class="mb-2">
                         <label class="form-label small fw-semibold text-secondary">Select Building *</label>
                         <!-- Added onchange event for AJAX -->
-                        <select name="building_id" id="building_id" class="form-select form-select-sm" required autofocus onchange="checkName()">
+                        <select name="building_id" id="building_id" class="form-select form-select-sm" required <?= $keep_building_id > 0 ? '' : 'autofocus' ?> onchange="checkName()">
                             <option value="">-- Choose Building --</option>
                             <?php foreach ($buildings as$b): ?>
-                                <option value="<?= $b['id'] ?>"><?= htmlspecialchars($b['building_name']) ?></option>
+                                <option value="<?= $b['id'] ?>" <?= ($keep_building_id === (int)$b['id']) ? 'selected' : '' ?>><?= htmlspecialchars($b['building_name']) ?></option>
                             <?php endforeach; ?>
                         </select>
                     </div>
 
                     <div class="mb-3">
-                        <label class="form-label small fw-semibold text-secondary">Block Name *</label>
+                        <label class="form-label small fw-semibold text-secondary">Block Name(s) *</label>
                         <!-- Added onkeyup for AJAX check -->
-                        <input type="text" name="block_name" id="block_name" class="form-control form-control-sm text-uppercase" placeholder="E.G. BLOCK A" required onkeyup="checkName()">
+                        <input type="text" name="block_name" id="block_name" class="form-control form-control-sm text-uppercase" placeholder="E.G. BLOCK A / BLOCK A, BLOCK B, BLOCK C" required onkeyup="checkName()" <?= $keep_building_id > 0 ? 'autofocus' : '' ?>>
+                        <small class="text-muted d-block mt-1" id="multiBlockHint" style="font-size: 0.7rem;">Tip: Enter comma-separated names to add multiple blocks at once. Building stays selected after saving.</small>
                         <!-- Error Message Span -->
                         <span id="name_error" class="text-danger small mt-1 fw-bold" style="display: none;"><i class="bi bi-exclamation-triangle"></i> This block already exists in the selected building!</span>
                     </div>
@@ -181,6 +225,8 @@ function editRow(d) {
     document.getElementById('building_id').value = d.building_id;
     document.getElementById('block_name').value = d.block_name;
     document.getElementById('status').checked = (parseInt(d.status) === 1);
+    const hint = document.getElementById('multiBlockHint');
+    if (hint) hint.style.display = 'none';
     document.getElementById('formTitle').innerHTML = '<i class="bi bi-pencil-square text-warning me-1"></i> Edit Block';
     document.getElementById('btnSubmit').innerText = 'Update Block';
     
@@ -191,6 +237,8 @@ function editRow(d) {
 
 function resetForm() {
     document.getElementById('edit_id').value = '0';
+    const hint = document.getElementById('multiBlockHint');
+    if (hint) hint.style.display = '';
     document.getElementById('formTitle').innerHTML = '<i class="bi bi-grid text-primary me-1"></i> Add Block';
     document.getElementById('btnSubmit').innerText = 'Save Block';
     
@@ -209,7 +257,7 @@ function checkName() {
     let errorSpan = document.getElementById('name_error');
     let btnSubmit = document.getElementById('btnSubmit');
 
-    if (nameInput.length === 0 || buildingId === "") {
+    if (nameInput.length === 0 || buildingId === "" || (editId === '0' && nameInput.includes(','))) {
         errorSpan.style.display = 'none';
         btnSubmit.disabled = false;
         return;
