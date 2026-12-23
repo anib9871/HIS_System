@@ -3,7 +3,7 @@
 error_reporting(E_ALL);
 ini_set('display_errors', 1);
 
-// Session start karein agar nahi hai
+// Start session if not already started
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
@@ -93,7 +93,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_city'])) {
     $edit_id   = (int)($_POST['edit_id'] ?? 0);
 
     // Using 'or' to prevent syntax corruption issues on copy-paste
-    if ($state_id === 0 or empty($city_name)) {$_SESSION['swal_error'] = "State select karna aur City name daalna zaroori hai.";
+    if ($state_id === 0 or empty($city_name)) {$_SESSION['swal_error'] = "Please select a State and enter a City Name.";
     } else {
         try {
             if ($edit_id > 0) {
@@ -105,10 +105,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_city'])) {
                 $chk =$tenant_pdo->prepare("SELECT id FROM master_city WHERE state_id = ? AND city_name = ? AND org_id = ? AND center_id = ?");
                 $chk->execute([$state_id,$city_name, $org_id,$center_id]);
                 
-                if ($chk->fetch()) {$_SESSION['swal_error'] = "Yeh city is state me pehle se added hai!";
+                if ($chk->fetch()) {$_SESSION['swal_error'] = "This city is already added in the selected state!";
                 } else {
                     $stmt =$tenant_pdo->prepare("INSERT INTO master_city (org_id, center_id, state_id, city_name, status) VALUES (?, ?, ?, ?, ?)");
-                    $stmt->execute([$org_id,$center_id, $state_id,$city_name, $status]);$_SESSION['swal_success'] = "Nayi City successfully add ho gayi.";
+                    $stmt->execute([$org_id,$center_id, $state_id,$city_name, $status]);$_SESSION['swal_success'] = "New City added successfully.";
                 }
             }
             header("Location: master_city.php");
