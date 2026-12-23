@@ -300,34 +300,40 @@ try {
 
 
     // Fetch organization profile from the current tenant.
-
-    $orgStmt = $tenant_pdo->query("
-
-        SELECT
-
-            org_name,
-
-            tagline,
-
-            email,
-
-            phone,
-
-            address,
-
-            city,
-
-            pincode,
-
-            gst_no
-
-        FROM org_profile
-
-        WHERE id = 1
-
-        LIMIT 1
-
-    ");
+    $hasOrgCityId = (int)$tenant_pdo->query("SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'org_profile' AND COLUMN_NAME = 'city_id'")->fetchColumn() > 0;
+    if ($hasOrgCityId) {
+        $orgStmt = $tenant_pdo->query("
+            SELECT
+                o.org_name,
+                o.tagline,
+                o.email,
+                o.phone,
+                o.address,
+                o.city_id,
+                COALESCE(mc.city_name, '') AS city_name,
+                o.pincode,
+                o.gst_no
+            FROM org_profile o
+            LEFT JOIN master_city mc ON mc.id = o.city_id
+            WHERE o.id = 1
+            LIMIT 1
+        ");
+    } else {
+        $orgStmt = $tenant_pdo->query("
+            SELECT
+                org_name,
+                tagline,
+                email,
+                phone,
+                address,
+                city AS city_name,
+                pincode,
+                gst_no
+            FROM org_profile
+            WHERE id = 1
+            LIMIT 1
+        ");
+    }
 
 
 
@@ -443,7 +449,7 @@ try {
 
         implode(', ', array_filter([
 
-            trim($org['city'] ?? ''),
+            trim($org['city_name'] ?? $org['city'] ?? ''),
 
             trim($org['pincode'] ?? '')
 
