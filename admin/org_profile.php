@@ -3,7 +3,7 @@
 error_reporting(E_ALL);
 ini_set('display_errors', 1);
 
-// Session start karein agar nahi hai
+// Start session if not already started
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
@@ -23,18 +23,37 @@ try {
             email VARCHAR(100) NULL,
             phone VARCHAR(30) NULL,
             address TEXT NULL,
-            city VARCHAR(100) NULL,
             state_id INT NULL,
+            city_id INT NULL,
             pincode VARCHAR(20) NULL,
             gst_no VARCHAR(30) NULL,
             status TINYINT(1) DEFAULT 1,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         ) ENGINE=InnoDB;
     ");
-    $tenant_pdo->exec("ALTER TABLE org_profile ADD COLUMN IF NOT EXISTS mnemonic VARCHAR(4) NULL AFTER org_name;");
-    $tenant_pdo->exec("ALTER TABLE org_profile ADD COLUMN IF NOT EXISTS gst_no VARCHAR(30) NULL AFTER pincode;");
-    $tenant_pdo->exec("ALTER TABLE org_profile ADD COLUMN IF NOT EXISTS state_id INT NULL AFTER city;");
-    $tenant_pdo->exec("ALTER TABLE org_profile ADD COLUMN IF NOT EXISTS city_id INT NULL AFTER state_id;");
+
+    $ensureOrgCol = function (string $col, string $def) use ($tenant_pdo): void {
+        $chkCol = $tenant_pdo->prepare("SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'org_profile' AND COLUMN_NAME = ?");
+        $chkCol->execute([$col]);
+        if ((int)$chkCol->fetchColumn() === 0) {
+            $tenant_pdo->exec("ALTER TABLE `org_profile` ADD COLUMN `{$col}` {$def}");
+        }
+    };
+    $ensureOrgCol('mnemonic', 'VARCHAR(4) NULL AFTER org_name');
+    $ensureOrgCol('gst_no', 'VARCHAR(30) NULL AFTER pincode');
+    $ensureOrgCol('state_id', 'INT NULL AFTER address');
+    $ensureOrgCol('city_id', 'INT NULL AFTER state_id');
+
+    $hasLegacyCity = $tenant_pdo->query("SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'org_profile' AND COLUMN_NAME = 'city'")->fetchColumn();
+    if ((int)$hasLegacyCity > 0) {
+        $tenant_pdo->exec("
+            UPDATE org_profile o
+            INNER JOIN master_city mc ON UPPER(TRIM(mc.city_name)) = UPPER(TRIM(o.city))
+            SET o.city_id = mc.id
+            WHERE o.city_id IS NULL AND o.city IS NOT NULL AND TRIM(o.city) <> ''
+        ");
+        $tenant_pdo->exec("ALTER TABLE `org_profile` DROP COLUMN `city`");
+    }
 } catch (Exception $e) {}
 
 // 2. Handle Form Submission & Update
@@ -204,7 +223,10 @@ require_once __DIR__ . '/layout_header.php';
                         </div>
                         
                         <div class="col-md-3">
-                            <label class="form-label small fw-semibold text-secondary mb-1">City</label>
+                            <label class="form-label small fw-semibold text-secondary mb-1">
+                                City
+                                <span id="selectedCityIdBadge" class="badge bg-light text-secondary border ms-1" style="font-size: 0.65rem; display: none;"></span>
+                            </label>
                             <select name="city_id" id="city_id" class="form-select form-select-sm">
                                 <option value="">-- Select City --</option>
                             </select>
@@ -275,6 +297,18 @@ const stateSelect = document.getElementById('state_id');
 const citySelect = document.getElementById('city_id');
 const preSelectedCityId = "<?= $org['city_id'] ?? '' ?>";
 
+function updateSelectedCityIdBadge() {
+    const badge = document.getElementById('selectedCityIdBadge');
+    if (!badge || !citySelect) return;
+    if (citySelect.value) {
+        badge.textContent = 'ID: ' + citySelect.value;
+        badge.style.display = 'inline-block';
+    } else {
+        badge.textContent = '';
+        badge.style.display = 'none';
+    }
+}
+
 function loadCities() {
     const selectedStateId = stateSelect.value;
     
@@ -297,10 +331,12 @@ function loadCities() {
             citySelect.appendChild(option);
         });
     }
+    updateSelectedCityIdBadge();
 }
 
 // Event listener
 stateSelect.addEventListener('change', loadCities);
+citySelect.addEventListener('change', updateSelectedCityIdBadge);
 
 // Call on page load to pre-fill cities if state is already selected
 document.addEventListener('DOMContentLoaded', loadCities);
