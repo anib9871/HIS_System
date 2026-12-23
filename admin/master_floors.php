@@ -2,7 +2,7 @@
 // admin/master_floors.php
 require_once __DIR__ . '/../config/tenant_db.php';
 
-// Session start karein agar nahi hai
+// Start session if not already started
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
@@ -17,7 +17,7 @@ if (isset($_GET['check_name'])) {
     $name = strtoupper(trim($_GET['check_name']));$b_id = (int)($_GET['b_id'] ?? 0);$blk_id = !empty($_GET['blk_id']) ? (int)$_GET['blk_id'] : null;
     $edit_id = (int)($_GET['edit_id'] ?? 0);
     
-    // Agar block select kiya hai, toh us block mein check karo, warna wahan check karo jahan block IS NULL
+    // If a block is selected, check within that block; otherwise check where block IS NULL
     if ($blk_id) {
         $stmt =$tenant_pdo->prepare("SELECT COUNT(*) FROM master_floors WHERE floor_name = ? AND building_id = ? AND block_id = ? AND org_id = ? AND center_id = ? AND id != ?");
         $stmt->execute([$name,$b_id, $blk_id,$org_id, $center_id,$edit_id]);
@@ -31,29 +31,94 @@ if (isset($_GET['check_name'])) {
     exit;
 }
 
-// Save / Update
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_floor'])) {$building_id = (int)($_POST['building_id'] ?? 0);$block_id    = !empty($_POST['block_id']) ? (int)$_POST['block_id'] : null;
-    // FULL CAPITALIZATION - Text hamesha uppercase mein save hoga
-    $floor_name  = strtoupper(trim($_POST['floor_name'] ?? ''));
+// Save / Update (supports single or multiple floor entry while preserving selected Building & Block)
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_floor'])) {
+    $building_id = (int)($_POST['building_id'] ?? 0);
+    $block_id    = !empty($_POST['block_id']) ? (int)$_POST['block_id'] : null;
     $status      = isset($_POST['status']) ? 1 : 0;
     $edit_id     = (int)($_POST['edit_id'] ?? 0);
 
-    if ($building_id === 0 || empty($floor_name)) {$_SESSION['swal_error'] = "Building and Floor Name are required.";
+    // Collect floor names from array inputs (and allow comma-separated names)
+    $rawInputs = $_POST['floor_names'] ?? [$_POST['floor_name'] ?? ''];
+    if (!is_array($rawInputs)) {
+        $rawInputs = [$rawInputs];
+    }
+    $floorNames = [];
+    foreach ($rawInputs as $rawVal) {
+        $parts = ($edit_id > 0) ? [$rawVal] : explode(',', (string)$rawVal);
+        foreach ($parts as $part) {
+            // FULL CAPITALIZATION - Text will always be saved in uppercase
+            $clean = strtoupper(trim((string)$part));
+            if ($clean !== '' && !in_array($clean, $floorNames, true)) {
+                $floorNames[] = $clean;
+            }
+        }
+    }
+
+    if ($building_id === 0 || empty($floorNames)) {
+        $_SESSION['swal_error'] = "Building and at least one Floor Name are required.";
     } else {
         try {
             if ($edit_id > 0) {
-                $stmt =$tenant_pdo->prepare("UPDATE master_floors SET building_id = ?, block_id = ?, floor_name = ?, status = ? WHERE id = ? AND org_id = ? AND center_id = ?");
-                $stmt->execute([$building_id,$block_id, $floor_name,$status, $edit_id,$org_id, $center_id]);$_SESSION['swal_success'] = "Floor updated successfully.";
+                $singleName = $floorNames[0];
+                if ($block_id) {
+                    $dup = $tenant_pdo->prepare("SELECT COUNT(*) FROM master_floors WHERE floor_name = ? AND building_id = ? AND block_id = ? AND org_id = ? AND center_id = ? AND id != ?");
+                    $dup->execute([$singleName, $building_id, $block_id, $org_id, $center_id, $edit_id]);
+                } else {
+                    $dup = $tenant_pdo->prepare("SELECT COUNT(*) FROM master_floors WHERE floor_name = ? AND building_id = ? AND block_id IS NULL AND org_id = ? AND center_id = ? AND id != ?");
+                    $dup->execute([$singleName, $building_id, $org_id, $center_id, $edit_id]);
+                }
+                if ((int)$dup->fetchColumn() > 0) {
+                    $_SESSION['swal_error'] = "Floor '{$singleName}' already exists in the selected location!";
+                } else {
+                    $stmt = $tenant_pdo->prepare("UPDATE master_floors SET building_id = ?, block_id = ?, floor_name = ?, status = ? WHERE id = ? AND org_id = ? AND center_id = ?");
+                    $stmt->execute([$building_id, $block_id, $singleName, $status, $edit_id, $org_id, $center_id]);
+                    $_SESSION['swal_success'] = "Floor updated successfully.";
+                }
             } else {
-                $stmt =$tenant_pdo->prepare("INSERT INTO master_floors (org_id, center_id, building_id, block_id, floor_name, status) VALUES (?, ?, ?, ?, ?, ?)");
-                $stmt->execute([$org_id, $center_id,$building_id, $block_id,$floor_name, $status]);$_SESSION['swal_success'] = "Floor added successfully.";
+                $added = 0;
+                $skipped = 0;
+                $dupWithBlk = $tenant_pdo->prepare("SELECT COUNT(*) FROM master_floors WHERE floor_name = ? AND building_id = ? AND block_id = ? AND org_id = ? AND center_id = ?");
+                $dupNoBlk   = $tenant_pdo->prepare("SELECT COUNT(*) FROM master_floors WHERE floor_name = ? AND building_id = ? AND block_id IS NULL AND org_id = ? AND center_id = ?");
+                $insStmt    = $tenant_pdo->prepare("INSERT INTO master_floors (org_id, center_id, building_id, block_id, floor_name, status) VALUES (?, ?, ?, ?, ?, ?)");
+
+                foreach ($floorNames as $fname) {
+                    if ($block_id) {
+                        $dupWithBlk->execute([$fname, $building_id, $block_id, $org_id, $center_id]);
+                        $exists = (int)$dupWithBlk->fetchColumn() > 0;
+                    } else {
+                        $dupNoBlk->execute([$fname, $building_id, $org_id, $center_id]);
+                        $exists = (int)$dupNoBlk->fetchColumn() > 0;
+                    }
+                    if ($exists) {
+                        $skipped++;
+                        continue;
+                    }
+                    $insStmt->execute([$org_id, $center_id, $building_id, $block_id, $fname, $status]);
+                    $added++;
+                }
+
+                if ($added > 0) {
+                    $msg = $added === 1 ? "Floor added successfully." : "{$added} floors added successfully.";
+                    if ($skipped > 0) {
+                        $msg .= " ({$skipped} duplicate skipped.)";
+                    }
+                    $_SESSION['swal_success'] = $msg;
+                } else {
+                    $_SESSION['swal_error'] = "All entered floor(s) already exist in the selected location!";
+                }
             }
-            header("Location: master_floors.php");
+            $qs = '?b_id=' . $building_id . ($block_id ? '&blk_id=' . $block_id : '');
+            header("Location: master_floors.php" . $qs);
             exit;
-        } catch (PDOException $e) {$_SESSION['swal_error'] = "Database Error: " . $e->getMessage();
+        } catch (PDOException $e) {
+            $_SESSION['swal_error'] = "Database Error: " . $e->getMessage();
         }
     }
 }
+
+$keep_building_id = (int)($_GET['b_id'] ?? 0);
+$keep_block_id    = (int)($_GET['blk_id'] ?? 0);
 
 // Toggle Status
 if (isset($_GET['toggle_status'])) {
@@ -103,10 +168,10 @@ require_once __DIR__ . '/layout_header.php';
                     <div class="mb-2">
                         <label class="form-label small fw-semibold text-secondary">Select Building *</label>
                         <!-- Added checkName() on change -->
-                        <select name="building_id" id="building_id" class="form-select form-select-sm" required onchange="filterBlocksByBuilding(); checkName();" autofocus>
+                        <select name="building_id" id="building_id" class="form-select form-select-sm" required onchange="filterBlocksByBuilding(); checkName();" <?= $keep_building_id > 0 ? '' : 'autofocus' ?>>
                             <option value="">-- Choose Building --</option>
                             <?php foreach ($buildings as$b): ?>
-                                <option value="<?= $b['id'] ?>"><?= htmlspecialchars($b['building_name']) ?></option>
+                                <option value="<?= $b['id'] ?>" <?= ($keep_building_id === (int)$b['id']) ? 'selected' : '' ?>><?= htmlspecialchars($b['building_name']) ?></option>
                             <?php endforeach; ?>
                         </select>
                     </div>
@@ -117,15 +182,24 @@ require_once __DIR__ . '/layout_header.php';
                         <select name="block_id" id="block_id" class="form-select form-select-sm" onchange="checkName()">
                             <option value="">-- None / Common --</option>
                             <?php foreach ($blocks as$bk): ?>
-                                <option value="<?= $bk['id'] ?>" data-bld="<?= $bk['building_id'] ?>"><?= htmlspecialchars($bk['block_name']) ?></option>
+                                <option value="<?= $bk['id'] ?>" data-bld="<?= $bk['building_id'] ?>" <?= ($keep_block_id === (int)$bk['id']) ? 'selected' : '' ?>><?= htmlspecialchars($bk['block_name']) ?></option>
                             <?php endforeach; ?>
                         </select>
                     </div>
 
                     <div class="mb-3">
-                        <label class="form-label small fw-semibold text-secondary">Floor Name *</label>
-                        <!-- Added text-uppercase and checkName() onkeyup -->
-                        <input type="text" name="floor_name" id="floor_name" class="form-control form-control-sm text-uppercase" placeholder="E.G. GROUND FLOOR / 1ST FLOOR" required onkeyup="checkName()">
+                        <div class="d-flex justify-content-between align-items-center mb-1">
+                            <label class="form-label small fw-semibold text-secondary m-0">Floor Name(s) *</label>
+                            <button type="button" class="btn btn-outline-primary btn-sm py-0 px-2" id="btnAddFloorRow" onclick="addFloorInputRow()" style="font-size: 0.72rem;">
+                                <i class="bi bi-plus-lg me-1"></i>Add More
+                            </button>
+                        </div>
+                        <div id="floorNamesContainer" class="d-flex flex-column gap-2">
+                            <div class="input-group input-group-sm floor-input-row">
+                                <input type="text" name="floor_names[]" id="floor_name" class="form-control text-uppercase floor-name-input" placeholder="E.G. GROUND FLOOR (or comma-separated: GF, 1ST, 2ND)" required onkeyup="checkName()" <?= $keep_building_id > 0 ? 'autofocus' : '' ?>>
+                            </div>
+                        </div>
+                        <small class="text-muted d-block mt-1" id="multiFloorHint" style="font-size: 0.7rem;">Tip: Click <b>+ Add More</b> or use commas to add multiple floors at once. Building &amp; Block stay selected after saving.</small>
                         <!-- Error Message Span -->
                         <span id="name_error" class="text-danger small mt-1 fw-bold" style="display: none;"><i class="bi bi-exclamation-triangle"></i> This floor already exists in the selected location!</span>
                     </div>
@@ -210,8 +284,44 @@ function filterBlocksByBuilding() {
     }
 }
 
+function addFloorInputRow(value = '') {
+    const container = document.getElementById('floorNamesContainer');
+    if (!container) return;
+    const row = document.createElement('div');
+    row.className = 'input-group input-group-sm floor-input-row';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.name = 'floor_names[]';
+    input.className = 'form-control text-uppercase floor-name-input';
+    input.placeholder = 'Next floor name...';
+    input.value = value;
+    input.required = true;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-outline-danger';
+    btn.title = 'Remove';
+    btn.innerHTML = '<i class="bi bi-x"></i>';
+    btn.onclick = function() { row.remove(); };
+    row.appendChild(input);
+    row.appendChild(btn);
+    container.appendChild(row);
+    input.focus();
+}
+
+function clearExtraFloorRows() {
+    const rows = document.querySelectorAll('#floorNamesContainer .floor-input-row');
+    rows.forEach((row, idx) => {
+        if (idx > 0) row.remove();
+    });
+}
+
+document.addEventListener('DOMContentLoaded', function() {
+    filterBlocksByBuilding();
+});
+
 // --- Edit and Reset ---
 function editRow(d) {
+    clearExtraFloorRows();
     document.getElementById('edit_id').value = d.id;
     document.getElementById('building_id').value = d.building_id;
     filterBlocksByBuilding();
@@ -219,6 +329,11 @@ function editRow(d) {
     document.getElementById('floor_name').value = d.floor_name;
     document.getElementById('status').checked = (parseInt(d.status) === 1);
     
+    const addMoreBtn = document.getElementById('btnAddFloorRow');
+    if (addMoreBtn) addMoreBtn.style.display = 'none';
+    const hint = document.getElementById('multiFloorHint');
+    if (hint) hint.style.display = 'none';
+
     document.getElementById('formTitle').innerHTML = '<i class="bi bi-pencil-square text-warning me-1"></i> Edit Floor';
     document.getElementById('btnSubmit').innerText = 'Update Floor';
     
@@ -228,11 +343,19 @@ function editRow(d) {
 }
 
 function resetForm() {
+    clearExtraFloorRows();
     document.getElementById('edit_id').value = '0';
     document.getElementById('formTitle').innerHTML = '<i class="bi bi-layers text-primary me-1"></i> Add Floor';
     document.getElementById('btnSubmit').innerText = 'Save Floor';
+
+    const addMoreBtn = document.getElementById('btnAddFloorRow');
+    if (addMoreBtn) addMoreBtn.style.display = '';
+    const hint = document.getElementById('multiFloorHint');
+    if (hint) hint.style.display = '';
     
-    setTimeout(() => filterBlocksByBuilding(), 50); // Small delay to let form reset naturally
+    setTimeout(() => {
+        filterBlocksByBuilding();
+    }, 50); // Small delay to let form reset naturally
     
     document.getElementById('name_error').style.display = 'none';
     document.getElementById('btnSubmit').disabled = false;
@@ -250,7 +373,7 @@ function checkName() {
     let errorSpan = document.getElementById('name_error');
     let btnSubmit = document.getElementById('btnSubmit');
 
-    if (nameInput.length === 0 || buildingId === "") {
+    if (nameInput.length === 0 || buildingId === "" || (editId === '0' && nameInput.includes(','))) {
         errorSpan.style.display = 'none';
         btnSubmit.disabled = false;
         return;
