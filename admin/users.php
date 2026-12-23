@@ -2,7 +2,7 @@
 
 // admin/users.php
 
-// Session start karein agar nahi hai
+// Start session if not already started
 
 if (session_status() === PHP_SESSION_NONE) {
 
@@ -346,7 +346,7 @@ if (isset($_GET['toggle_status'])) {
 
         $stmt->execute([$new_st, $toggle_id]);
 
-        $_SESSION['swal_success'] = "User status update ho gaya!";
+        $_SESSION['swal_success'] = "User status updated successfully!";
 
     } catch (PDOException $e) {
 
@@ -366,10 +366,6 @@ $edit_data = null;
 
 $user_assigned_menus = [];
 
-$isCurrentFullAdmin = !empty($_SESSION['is_admin']) && (int)$_SESSION['is_admin'] === 1;
-$editPassPlain = '';
-$editPassNeedsReset = false;
-
 if (isset($_GET['edit'])) {
 
     $edit_id = (int)$_GET['edit'];
@@ -384,12 +380,6 @@ if (isset($_GET['edit'])) {
 
         $user_assigned_menus = json_decode($edit_data['menu_access'], true) ?: [];
 
-    }
-
-    if ($edit_data && $isCurrentFullAdmin) {
-        $editStoredPass = (string)($edit_data['password'] ?? '');
-        $editPassPlain = his_decrypt_password($editStoredPass);
-        $editPassNeedsReset = ($editStoredPass !== '' && $editPassPlain === '');
     }
 
 }
@@ -430,11 +420,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
 
     if (empty($fullname) || empty($username) || empty($role_id)) {
 
-        $_SESSION['swal_error'] = "Mandatory fields bharna zaroori hai!";
+        $_SESSION['swal_error'] = "Please fill in all mandatory fields!";
 
     } elseif ($selected_role_type === 'doctor' && $doctor_id <= 0) {
 
-        $_SESSION['swal_error'] = "Doctor role ke liye Doctor Master se doctor select karna zaroori hai!";
+        $_SESSION['swal_error'] = "Please select a doctor from Doctor Master for the Doctor role!";
 
     } else {
 
@@ -442,7 +432,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
 
             if (empty($password)) {
 
-                $_SESSION['swal_error'] = "Password daalna zaroori hai!";
+                $_SESSION['swal_error'] = "Password is required!";
 
             } else {
 
@@ -461,7 +451,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 
                     $stmt->execute([$center_id, $role_id, ($selected_role_type === 'doctor' ? $doctor_id : null), $fullname, $username, $encPassword, $mobile, $selected_menus, $is_admin, $status]);
 
-                    $_SESSION['swal_success'] = "Staff user successfully ban gaya!";
+                    $_SESSION['swal_success'] = "Staff user created successfully!";
 
                     header("Location: users.php");
 
@@ -469,7 +459,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 
                 } catch (PDOException $e) {
 
-                    $_SESSION['swal_error'] = "Error: Username pehle se maujood ho sakta hai.";
+                    $_SESSION['swal_error'] = "Error: This username may already exist.";
 
                 }
 
@@ -512,7 +502,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 
                 }
 
-                $_SESSION['swal_success'] = "User permissions update ho gayi!";
+                $_SESSION['swal_success'] = "User permissions updated successfully!";
 
                 header("Location: users.php");
 
@@ -778,7 +768,7 @@ require_once __DIR__ . '/layout_header.php';
 
                             </select>
 
-                            <small class="text-muted">Doctor role ko uske Doctor Master profile se link karein.</small>
+                            <small class="text-muted">Link the Doctor role to their Doctor Master profile.</small>
 
                         </div>
 
@@ -806,17 +796,16 @@ require_once __DIR__ . '/layout_header.php';
 
                                 <div class="input-group input-group-sm">
 
-                                    <?php $showPlainOnEdit = ($edit_data && $isCurrentFullAdmin && $editPassPlain !== ''); ?>
                                     <input
 
-                                        type="<?= $showPlainOnEdit ? 'text' : 'password' ?>"
+                                        type="password"
 
                                         name="password"
 
                                         id="staffPassword"
 
                                         class="form-control"
-                                        value="<?= $showPlainOnEdit ? htmlspecialchars($editPassPlain, ENT_QUOTES, 'UTF-8') : '' ?>"
+                                        value=""
 
                                         autocomplete="new-password"
 
@@ -836,22 +825,17 @@ require_once __DIR__ . '/layout_header.php';
 
                                         onclick="toggleStaffPasswordVisibility()"
 
-                                        aria-label="<?= $showPlainOnEdit ? 'Hide password' : 'Show password' ?>"
+                                        aria-label="Show password"
 
-                                        title="<?= $showPlainOnEdit ? 'Hide password' : 'Show password' ?>"
+                                        title="Show password"
 
                                     >
 
-                                        <i class="bi <?= $showPlainOnEdit ? 'bi-eye-slash' : 'bi-eye' ?>" id="staffPasswordEyeIcon"></i>
+                                        <i class="bi bi-eye" id="staffPasswordEyeIcon"></i>
 
                                     </button>
 
                                 </div>
-                                <?php if ($editPassNeedsReset): ?>
-                                    <div class="text-warning-emphasis mt-1" style="font-size: 0.72rem;">
-                                        <i class="bi bi-info-circle me-1"></i>Old 1-way hashed password — naya password save karein (ya user 1 baar login kare) tab yeh edit par dikhne lagega.
-                                    </div>
-                                <?php endif; ?>
 
                             </div>
 
@@ -1059,7 +1043,7 @@ require_once __DIR__ . '/layout_header.php';
 
                     <h6 class="fw-bold text-dark m-0"><i class="bi bi-people-fill text-primary me-2"></i>Staff & Access Directory</h6>
 
-                    <!-- Search bar placeholder wapas pehle jaisa -->
+                    <!-- Search bar placeholder -->
 
                     <input type="text" id="searchUserInput" class="form-control form-control-sm w-50" placeholder="Search by name, role or username...">
 
@@ -1077,8 +1061,6 @@ require_once __DIR__ . '/layout_header.php';
 
                                 <th>Role & Branch</th>
 
-                                <?php if ($isCurrentFullAdmin): ?><th>Password</th><?php endif; ?>
-
                                 <th>Assigned Sub-Menus</th>
 
                                 <th>Status</th>
@@ -1093,7 +1075,7 @@ require_once __DIR__ . '/layout_header.php';
 
                             <?php if (empty($users)): ?>
 
-                                <tr><td colspan="<?= $isCurrentFullAdmin ? 6 : 5 ?>" class="text-center text-muted py-4">No staff users created yet.</td></tr>
+                                <tr><td colspan="5" class="text-center text-muted py-4">No staff users created yet.</td></tr>
 
                             <?php else: ?>
 
@@ -1102,8 +1084,6 @@ require_once __DIR__ . '/layout_header.php';
                                     <?php
 
                                         $u_menus = json_decode($u['menu_access'] ?? '[]', true) ?: [];
-
-                                        $dirPlainPass = $isCurrentFullAdmin ? his_decrypt_password((string)($u['password'] ?? '')) : '';
 
                                     ?>
 
@@ -1124,21 +1104,6 @@ require_once __DIR__ . '/layout_header.php';
                                             <div class="small text-muted mt-1"><?= htmlspecialchars($u['center_name'] ?? 'Main') ?></div>
 
                                         </td>
-
-                                        <?php if ($isCurrentFullAdmin): ?>
-                                        <td>
-                                            <?php if ($dirPlainPass !== ''): ?>
-                                                <div class="d-inline-flex align-items-center gap-1">
-                                                    <code id="dir_pw_<?= (int)$u['user_id'] ?>" data-pass="<?= htmlspecialchars($dirPlainPass, ENT_QUOTES, 'UTF-8') ?>">••••••</code>
-                                                    <button type="button" class="btn btn-link btn-sm p-0 text-secondary" title="Show/Hide Password" onclick="toggleDirPassword(<?= (int)$u['user_id'] ?>, this)">
-                                                        <i class="bi bi-eye"></i>
-                                                    </button>
-                                                </div>
-                                            <?php else: ?>
-                                                <span class="badge bg-warning-subtle text-warning-emphasis border" style="font-size:0.68rem;">Old Hash</span>
-                                            <?php endif; ?>
-                                        </td>
-                                        <?php endif; ?>
 
                                         <td>
 
@@ -1387,19 +1352,6 @@ window.addEventListener('DOMContentLoaded', () => {
     }
 
 });
-
-function toggleDirPassword(uid, btn) {
-    const el = document.getElementById('dir_pw_' + uid);
-    if (!el) return;
-    const icon = btn ? btn.querySelector('i') : null;
-    if (el.textContent === '••••••') {
-        el.textContent = el.getAttribute('data-pass') || '';
-        if (icon) { icon.classList.remove('bi-eye'); icon.classList.add('bi-eye-slash'); }
-    } else {
-        el.textContent = '••••••';
-        if (icon) { icon.classList.remove('bi-eye-slash'); icon.classList.add('bi-eye'); }
-    }
-}
 
 function toggleStaffPasswordVisibility() {
 
