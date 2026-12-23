@@ -44,7 +44,8 @@ $facility_pages = [
     'master_blocks.php',
     'master_floors.php',
     'master_room_categories.php',
-    'master_rooms.php'
+    'master_rooms.php',
+    'master_beds.php'
 ];
 $is_facility_active = in_array($current_page, $facility_pages);
 
@@ -73,9 +74,14 @@ $general_master_pages = [
 $prescription_pages = [
     'master_units.php',
     'frequency_master.php',
+    'master_frequency.php',
+    'master_frequencies.php',
     'master_meals.php',
     'master_durations.php',
     'master_medicines.php',
+    'master_routes.php',
+    'master_timings.php',
+    'master_prescription_instructions.php',
     'master_symptoms.php',
     'master_diagnoses.php',
     'master_investigations.php',
@@ -1189,6 +1195,8 @@ document.addEventListener('click', function (event) {
     // Reveal the full menu first; preserve the mini-sidebar preference for the next page load.
     document.body.classList.remove('sidebar-collapsed');
     try { sessionStorage.setItem('admin_sidebar_collapsed', '0'); } catch (e) {}
+    const sbToggleBtn = document.getElementById('sidebarToggleBtn');
+    if (sbToggleBtn) sbToggleBtn.setAttribute('aria-expanded', 'true');
 
     // If this submenu was already open, just reveal it; don't let Bootstrap
     // interpret the same click as a request to close it.
