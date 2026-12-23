@@ -188,18 +188,10 @@ require_once __DIR__ . '/layout_header.php';
                     </div>
 
                     <div class="mb-3">
-                        <div class="d-flex justify-content-between align-items-center mb-1">
-                            <label class="form-label small fw-semibold text-secondary m-0">Floor Name(s) *</label>
-                            <button type="button" class="btn btn-outline-primary btn-sm py-0 px-2" id="btnAddFloorRow" onclick="addFloorInputRow()" style="font-size: 0.72rem;">
-                                <i class="bi bi-plus-lg me-1"></i>Add More
-                            </button>
-                        </div>
-                        <div id="floorNamesContainer" class="d-flex flex-column gap-2">
-                            <div class="input-group input-group-sm floor-input-row">
-                                <input type="text" name="floor_names[]" id="floor_name" class="form-control text-uppercase floor-name-input" placeholder="E.G. GROUND FLOOR (or comma-separated: GF, 1ST, 2ND)" required onkeyup="checkName()" <?= $keep_building_id > 0 ? 'autofocus' : '' ?>>
-                            </div>
-                        </div>
-                        <small class="text-muted d-block mt-1" id="multiFloorHint" style="font-size: 0.7rem;">Tip: Click <b>+ Add More</b> or use commas to add multiple floors at once. Building &amp; Block stay selected after saving.</small>
+                        <label class="form-label small fw-semibold text-secondary">Floor Name(s) *</label>
+                        <!-- Added text-uppercase and checkName() onkeyup -->
+                        <input type="text" name="floor_name" id="floor_name" class="form-control form-control-sm text-uppercase" placeholder="E.G. GROUND FLOOR / 1ST, 2ND, 3RD FLOOR" required onkeyup="checkName()" <?= $keep_building_id > 0 ? 'autofocus' : '' ?>>
+                        <small class="text-muted d-block mt-1" id="multiFloorHint" style="font-size: 0.7rem;">Tip: Enter comma-separated names to add multiple floors at once. Building &amp; Block stay selected after saving.</small>
                         <!-- Error Message Span -->
                         <span id="name_error" class="text-danger small mt-1 fw-bold" style="display: none;"><i class="bi bi-exclamation-triangle"></i> This floor already exists in the selected location!</span>
                     </div>
@@ -284,44 +276,12 @@ function filterBlocksByBuilding() {
     }
 }
 
-function addFloorInputRow(value = '') {
-    const container = document.getElementById('floorNamesContainer');
-    if (!container) return;
-    const row = document.createElement('div');
-    row.className = 'input-group input-group-sm floor-input-row';
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.name = 'floor_names[]';
-    input.className = 'form-control text-uppercase floor-name-input';
-    input.placeholder = 'Next floor name...';
-    input.value = value;
-    input.required = true;
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'btn btn-outline-danger';
-    btn.title = 'Remove';
-    btn.innerHTML = '<i class="bi bi-x"></i>';
-    btn.onclick = function() { row.remove(); };
-    row.appendChild(input);
-    row.appendChild(btn);
-    container.appendChild(row);
-    input.focus();
-}
-
-function clearExtraFloorRows() {
-    const rows = document.querySelectorAll('#floorNamesContainer .floor-input-row');
-    rows.forEach((row, idx) => {
-        if (idx > 0) row.remove();
-    });
-}
-
 document.addEventListener('DOMContentLoaded', function() {
     filterBlocksByBuilding();
 });
 
 // --- Edit and Reset ---
 function editRow(d) {
-    clearExtraFloorRows();
     document.getElementById('edit_id').value = d.id;
     document.getElementById('building_id').value = d.building_id;
     filterBlocksByBuilding();
@@ -329,8 +289,6 @@ function editRow(d) {
     document.getElementById('floor_name').value = d.floor_name;
     document.getElementById('status').checked = (parseInt(d.status) === 1);
     
-    const addMoreBtn = document.getElementById('btnAddFloorRow');
-    if (addMoreBtn) addMoreBtn.style.display = 'none';
     const hint = document.getElementById('multiFloorHint');
     if (hint) hint.style.display = 'none';
 
@@ -343,13 +301,10 @@ function editRow(d) {
 }
 
 function resetForm() {
-    clearExtraFloorRows();
     document.getElementById('edit_id').value = '0';
     document.getElementById('formTitle').innerHTML = '<i class="bi bi-layers text-primary me-1"></i> Add Floor';
     document.getElementById('btnSubmit').innerText = 'Save Floor';
 
-    const addMoreBtn = document.getElementById('btnAddFloorRow');
-    if (addMoreBtn) addMoreBtn.style.display = '';
     const hint = document.getElementById('multiFloorHint');
     if (hint) hint.style.display = '';
     
