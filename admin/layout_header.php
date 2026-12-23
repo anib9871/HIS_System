@@ -105,22 +105,27 @@ if (is_string($user_menus)) {
 }
 $is_full_admin = !empty($_SESSION['is_admin']) && (int)$_SESSION['is_admin'] === 1;
 
-// Resolve the allotted center name only when this login has a center assigned.
-// The center is optional: users without an allocation will not see a Center label.
-$header_center_name = trim((string)($_SESSION['center_name'] ?? ''));
+// Resolve the allotted center name only when an active center exists in master_centers.
+// Do not display a stale or non-existent center label when no active center is configured.
+$header_center_name = '';
 $header_center_id = (int)($_SESSION['center_id'] ?? 0);
-if ($header_center_name === '' && $header_center_id > 0 && isset($tenant_pdo) && $tenant_pdo instanceof PDO) {
+if ($header_center_id > 0 && isset($tenant_pdo) && $tenant_pdo instanceof PDO) {
     try {
         $center_stmt = $tenant_pdo->prepare("SELECT center_name FROM master_centers WHERE center_id = ? AND status = 1 LIMIT 1");
         $center_stmt->execute([$header_center_id]);
-        $header_center_name = trim((string)($center_stmt->fetchColumn() ?: ''));
-        if ($header_center_name !== '') {
+        $resolved_center = trim((string)($center_stmt->fetchColumn() ?: ''));
+        if ($resolved_center !== '') {
+            $header_center_name = $resolved_center;
             $_SESSION['center_name'] = $header_center_name;
+        } else {
+            unset($_SESSION['center_name']);
         }
     } catch (Throwable $e) {
         // Keep the header usable if center allocation/table is not configured.
         $header_center_name = '';
     }
+} else {
+    unset($_SESSION['center_name']);
 }
 
 function has_access($menu_key, $is_full_admin, $user_menus) {
@@ -1131,7 +1136,7 @@ $radiology_keys = ['radiology'];
                     </div>
                 <?php endif; ?>
 
-                <?php if ($header_center_name !== ''): ?>
+                <?php if ($header_center_name !== '' && strcasecmp($header_center_name, $header_org_name) !== 0): ?>
                     <div class="vr my-1 text-muted" style="height: 20px;"></div>
                     <div class="d-flex align-items-center gap-1 small text-dark" title="Assigned Center">
                         <i class="bi bi-geo-alt text-info"></i>
