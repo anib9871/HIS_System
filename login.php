@@ -210,14 +210,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             if ($t_user && his_password_matches($password, (string)$t_user['password'])) {
                 his_rate_clear($username);
-                // Auto-upgrade legacy 1-way hashed or plain passwords to 2-way AES-256-GCM on login
-                $storedUserPass = (string)($t_user['password'] ?? '');
-                if (strpos($storedUserPass, 'enc:v1:') !== 0) {
-                    try {
-                        $tenant_pdo->prepare("UPDATE tenant_users SET password = ? WHERE user_id = ?")
-                            ->execute([his_encrypt_password($password), (int)$t_user['user_id']]);
-                    } catch (Throwable $ignored) {}
-                }
                 session_regenerate_id(true);
 
                 $lic = his_read_license();
