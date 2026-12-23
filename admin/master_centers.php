@@ -1,7 +1,7 @@
 <?php
 // admin/master_centers.php
 
-// Session start karein agar nahi hai
+// Start session if not already started
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
@@ -59,7 +59,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
     $status         = isset($_POST['status']) ? 1 : 0;
     $center_id      = (int)($_POST['center_id'] ?? 0);
 
-    if (empty($center_name) || empty($center_code)) {$_SESSION['swal_error'] = "Center Name aur Code zaroori hain!";
+    if (empty($center_name) || empty($center_code)) {$_SESSION['swal_error'] = "Center Name and Code are required!";
     } else {
         if ($_POST['action'] === 'save_center') {
             try {
@@ -67,10 +67,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
                     INSERT INTO master_centers (center_name, center_code, contact_person, contact_no, address, status)
                     VALUES (?, ?, ?, ?, ?, ?)
                 ");
-                $stmt->execute([$center_name, $center_code,$contact_person, $contact_no,$address, $status]);$_SESSION['swal_success'] = "Center / Branch add ho gaya!";
+                $stmt->execute([$center_name, $center_code,$contact_person, $contact_no,$address, $status]);$_SESSION['swal_success'] = "Center / Branch added successfully!";
                 header("Location: master_centers.php");
                 exit;
-            } catch (PDOException $e) {$_SESSION['swal_error'] = "Center Code pehle se maujood hai!";
+            } catch (PDOException $e) {$_SESSION['swal_error'] = "Center Code already exists!";
             }
         } elseif ($_POST['action'] === 'update_center') {
             try {
