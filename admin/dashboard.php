@@ -10,22 +10,20 @@ $total_users = 0;
 $total_centers = 0;
 $recent_opd = [];
 
-try {
-    $today = date('Y-m-d');
-    $total_patients = $tenant_pdo->query("SELECT COUNT(*) FROM opd_patients")->fetchColumn() ?: 0;
-    $today_visits   = $tenant_pdo->query("SELECT COUNT(*) FROM opd_visits WHERE visit_date = '{$today}'")->fetchColumn() ?: 0;
-    $total_users    = $tenant_pdo->query("SELECT COUNT(*) FROM tenant_users WHERE status = 1")->fetchColumn() ?: 0;
-    $total_centers  = $tenant_pdo->query("SELECT COUNT(*) FROM master_centers WHERE status = 1")->fetchColumn() ?: 0;
+$today = date('Y-m-d');
+try { $total_patients = (int)($tenant_pdo->query("SELECT COUNT(*) FROM patient_master")->fetchColumn() ?: 0); } catch (Exception $e) {}
+try { $today_visits   = (int)($tenant_pdo->query("SELECT COUNT(*) FROM opd_visits WHERE visit_date = '{$today}'")->fetchColumn() ?: 0); } catch (Exception $e) {}
+try { $total_users    = (int)($tenant_pdo->query("SELECT COUNT(*) FROM tenant_users WHERE status = 1")->fetchColumn() ?: 0); } catch (Exception $e) {}
+try { $total_centers  = (int)($tenant_pdo->query("SELECT COUNT(*) FROM master_centers WHERE status = 1")->fetchColumn() ?: 0); } catch (Exception $e) {}
 
+try {
     $recent_opd = $tenant_pdo->query("
         SELECT v.token_no, v.status, v.consultation_fee, p.fullname, p.uhid, p.mobile
         FROM opd_visits v
-        JOIN opd_patients p ON v.patient_id = p.patient_id
+        JOIN patient_master p ON v.patient_id = p.patient_id
         ORDER BY v.visit_id DESC LIMIT 5
     ")->fetchAll();
-} catch (Exception $e) {
-    // Safe fallback if tables are not initialized yet
-}
+} catch (Exception $e) {}
 ?>
 
 <div class="row g-3 mb-4">
