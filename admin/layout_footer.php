@@ -107,12 +107,18 @@
            2. MAIN MENUS
            Masters <-> OPD Services <-> IPD Services
            ===================================================== */
+        const hasBootstrapCollapse = (typeof bootstrap !== 'undefined' && typeof bootstrap.Collapse === 'function');
         const mainMenuCollapses = document.querySelectorAll('.sidebar-menu > li > .collapse');
         mainMenuCollapses.forEach(function (collapseEl) {
-            collapseEl.addEventListener('show.bs.collapse', function () {
+            collapseEl.addEventListener('show.bs.collapse', function (event) {
+                if (event.target !== collapseEl) return;
                 mainMenuCollapses.forEach(function (otherEl) {
                     if (otherEl !== collapseEl && otherEl.classList.contains('show')) {
-                        bootstrap.Collapse.getOrCreateInstance(otherEl, { toggle: false }).hide();
+                        if (hasBootstrapCollapse) {
+                            bootstrap.Collapse.getOrCreateInstance(otherEl, { toggle: false }).hide();
+                        } else {
+                            otherEl.classList.remove('show');
+                        }
                     }
                 });
             });
@@ -125,14 +131,44 @@
            ===================================================== */
         const nestedCollapses = document.querySelectorAll('#nestedPrescriptionSubmenu, #nestedFacilitySubmenu');
         nestedCollapses.forEach(function (collapseEl) {
-            collapseEl.addEventListener('show.bs.collapse', function () {
+            collapseEl.addEventListener('show.bs.collapse', function (event) {
+                if (event.target !== collapseEl) return;
                 nestedCollapses.forEach(function (otherEl) {
                     if (otherEl !== collapseEl && otherEl.classList.contains('show')) {
-                        bootstrap.Collapse.getOrCreateInstance(otherEl, { toggle: false }).hide();
+                        if (hasBootstrapCollapse) {
+                            bootstrap.Collapse.getOrCreateInstance(otherEl, { toggle: false }).hide();
+                        } else {
+                            otherEl.classList.remove('show');
+                        }
                     }
                 });
             });
         });
+
+        // Fallback toggle if Bootstrap JS bundle failed to load (e.g. offline CDN timeout)
+        if (!hasBootstrapCollapse && sidebar) {
+            sidebar.querySelectorAll('[data-bs-toggle="collapse"]').forEach(function (btn) {
+                btn.addEventListener('click', function (e) {
+                    e.preventDefault();
+                    const sel = btn.getAttribute('data-bs-target');
+                    const target = sel ? document.querySelector(sel) : null;
+                    if (!target) return;
+                    const willShow = !target.classList.contains('show');
+                    const group = target.matches('.sidebar-menu > li > .collapse') ? mainMenuCollapses : nestedCollapses;
+                    if (willShow) {
+                        group.forEach(function (otherEl) {
+                            if (otherEl !== target) {
+                                otherEl.classList.remove('show');
+                                const ob = sidebar.querySelector('[data-bs-target="#' + otherEl.id + '"]');
+                                if (ob) ob.setAttribute('aria-expanded', 'false');
+                            }
+                        });
+                    }
+                    target.classList.toggle('show', willShow);
+                    btn.setAttribute('aria-expanded', String(willShow));
+                });
+            });
+        }
 
 
         /* =====================================================
@@ -147,11 +183,11 @@
             'prescription_template_master.php'
         ];
         const facilityPages = [
-            'master_buildings.php', 'master_blocks.php', 'master_floors.php', 'master_room_categories.php', 'master_rooms.php'
+            'master_buildings.php', 'master_blocks.php', 'master_floors.php', 'master_room_categories.php', 'master_rooms.php', 'master_beds.php'
         ];
         const generalMasterPages = [
             'org_profile.php', 'master_states.php', 'master_city.php', 'master_financial_year.php',
-            'master_centers.php', 'users.php', 'master_doctors.php', 'master_departments.php',
+            'master_centers.php', 'users.php', 'master_roles.php', 'patient_master.php', 'master_doctors.php', 'master_departments.php',
             'master_qualifications.php', 'master_specializations.php', 'master_days.php',
             'master_payment_modes.php', 'master_insurance_categories.php', 'master_doctor_services.php',
             'master_doctor_tariff.php'
@@ -209,13 +245,32 @@
            Applies to all date inputs & the Doctor Desk
            ===================================================== */
         if (typeof flatpickr !== 'undefined') {
-            // Display DD-MM-YYYY while submitting YYYY-MM-DD to PHP.
-            flatpickr('input[type="date"]', {
-                altInput: true,
-                altFormat: 'd-m-Y',
-                dateFormat: 'Y-m-d',
-                disableMobile: true,
-                allowInput: true
+            // Date-only fields: show DD-MM-YYYY, submit YYYY-MM-DD to PHP.
+            document.querySelectorAll('input[type="date"]').forEach(function (dateInput) {
+                if (dateInput._flatpickr) return;
+                flatpickr(dateInput, {
+                    altInput: true,
+                    altFormat: 'd-m-Y',
+                    dateFormat: 'Y-m-d',
+                    disableMobile: true,
+                    allowInput: true
+                });
+            });
+
+            // Date + time fields: show DD-MM-YYYY with 12-hour AM/PM time.
+            // The original named input submits MySQL-compatible YYYY-MM-DD HH:MM:SS.
+            document.querySelectorAll('input.js-datetime-picker').forEach(function (dateTimeInput) {
+                if (dateTimeInput._flatpickr) return;
+                flatpickr(dateTimeInput, {
+                    enableTime: true,
+                    time_24hr: false,
+                    dateFormat: 'Y-m-d H:i:S',
+                    altInput: true,
+                    altFormat: 'd-m-Y h:i K',
+                    minuteIncrement: 1,
+                    disableMobile: true,
+                    allowInput: true
+                });
             });
 
             // Specific handler for the Follow-Up Date button in Doctor Desk.
