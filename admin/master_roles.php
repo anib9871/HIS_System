@@ -124,3 +124,4 @@ require_once __DIR__ . '/layout_header.php';
   </div>
 </div>
 <?php if (!empty($_SESSION['swal_success'])): unset($_SESSION['swal_success']); endif; ?>
+<?php require_once __DIR__ . '/layout_footer.php'; ?>
