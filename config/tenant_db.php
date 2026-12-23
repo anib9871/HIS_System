@@ -30,11 +30,12 @@ if (his_is_lan_mode()) {
 // BASIC VALIDATION
 // ============================================================
 if (empty($tenant_host) || empty($tenant_user) || ($tenant_pass === '' && !his_is_lan_mode())) {
+    http_response_code(503);
     die("
         <div style='font-family:sans-serif;padding:20px;color:red;
         background:#ffe6e6;border:1px solid red;border-radius:6px;'>
             <h4>Database Configuration Error</h4>
-            <p>Database environment/config settings nahi mil rahi hain.</p>
+            <p>Database environment or configuration settings are missing.</p>
         </div>
     ");
 }
@@ -54,11 +55,13 @@ try {
         ]
     );
 } catch (PDOException $e) {
+    error_log("Tenant DB ({$active_tenant_db}) connection failed: " . $e->getMessage());
+    http_response_code(503);
     die("
         <div style='font-family:sans-serif;padding:20px;color:red;
         background:#ffe6e6;border:1px solid red;border-radius:6px;'>
             <h4>Tenant Database Error</h4>
-            <p>Database <b>" . htmlspecialchars($active_tenant_db) . "</b> se connect nahi ho saka.</p>
+            <p>Could not connect to database <b>" . htmlspecialchars($active_tenant_db) . "</b>.</p>
             <p>" . htmlspecialchars($e->getMessage()) . "</p>
         </div>
     ");
