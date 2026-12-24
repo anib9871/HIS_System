@@ -43,12 +43,12 @@ function his_github_get_latest(string $repo, string $branch): array
     curl_close($ch);
 
     if ($resp === false) {
-        return ['ok' => false, 'error' => 'GitHub connection failed: ' . $err];
+        return ['ok' => false, 'error' => 'Update server connection failed: ' . $err];
     }
     $json = json_decode($resp, true);
     if ($code !== 200 || !is_array($json) || empty($json['sha'])) {
         $msg = is_array($json) && !empty($json['message']) ? $json['message'] : "HTTP {$code}";
-        return ['ok' => false, 'error' => 'Could not fetch GitHub release info: ' . $msg];
+        return ['ok' => false, 'error' => 'Could not check update information: ' . $msg];
     }
     return [
         'ok'      => true,
@@ -127,10 +127,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } else {
                 $curSha = (string)($currentVersion['sha'] ?? '');
                 if ($curSha !== '' && $curSha === $latest['sha']) {
-                    $flash = "Your HIS System is already up to date ({$latest['short']}).";
+                    $flash = "Your HIS System is already up to date (Build {$latest['short']}).";
                     $flashType = 'success';
                 } else {
-                    $flash = "Update available! Latest commit: {$latest['short']} ({$latest['message']})";
+                    $flash = "New software update available (Build {$latest['short']}).";
                     $flashType = 'warning';
                 }
             }
@@ -241,7 +241,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         file_put_contents($versionFile, json_encode($currentVersion, JSON_PRETTY_PRINT));
                         @unlink($zipPath);
 
-                        $flash = "System updated cleanly to {$latest['short']}! Your hospital database and C:/ProgramData/HIS/config.php remain untouched.";
+                        $flash = "System updated cleanly to Build {$latest['short']}! Your hospital database and configuration remain untouched.";
                         $flashType = 'success';
                     }
                 }
@@ -250,14 +250,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
-$page_title = "System Update (GitHub)";
+$page_title = "System Software Update";
 require_once __DIR__ . '/layout_header.php';
 ?>
 
 <div class="container-fluid p-0">
     <div class="mb-3">
         <h4 class="fw-bold text-dark m-0">System Software Update</h4>
-        <small class="text-muted">1-Click update from GitHub (keeps hospital database &amp; license untouched)</small>
+        <small class="text-muted">1-Click software update (keeps hospital database &amp; license untouched)</small>
     </div>
 
     <?php if ($flash !== ''): ?>
@@ -271,14 +271,14 @@ require_once __DIR__ . '/layout_header.php';
                     <h6 class="fw-bold mb-3"><i class="bi bi-cloud-arrow-down text-primary me-2"></i>Update Status</h6>
                     <table class="table table-sm mb-4">
                         <tr>
-                            <th class="text-muted" style="width:160px;">GitHub Repo</th>
-                            <td><code><?= htmlspecialchars($repo) ?></code> (branch: <code><?= htmlspecialchars($branch) ?></code>)</td>
+                            <th class="text-muted" style="width:160px;">Update Channel</th>
+                            <td><span class="badge bg-primary-subtle text-primary border border-primary-subtle">Official HIS Cloud Server</span></td>
                         </tr>
                         <tr>
                             <th class="text-muted">Installed Version</th>
                             <td>
                                 <?php if (!empty($currentVersion['short'])): ?>
-                                    <code><?= htmlspecialchars($currentVersion['short']) ?></code>
+                                    <code>Build <?= htmlspecialchars($currentVersion['short']) ?></code>
                                     <small class="text-muted ms-1">(<?= htmlspecialchars((string)($currentVersion['updated_at'] ?? '')) ?>)</small>
                                 <?php else: ?>
                                     <span class="text-muted">Initial Installer Build</span>
@@ -287,10 +287,10 @@ require_once __DIR__ . '/layout_header.php';
                         </tr>
                         <?php if (is_array($latest) && !empty($latest['ok'])): ?>
                         <tr>
-                            <th class="text-muted">Latest GitHub</th>
+                            <th class="text-muted">Available Update</th>
                             <td>
-                                <code class="text-success fw-bold"><?= htmlspecialchars($latest['short']) ?></code>
-                                <div class="small text-muted"><?= htmlspecialchars($latest['message']) ?></div>
+                                <code class="text-success fw-bold">Build <?= htmlspecialchars($latest['short']) ?></code>
+                                <div class="small text-muted">Ready to install</div>
                             </td>
                         </tr>
                         <?php endif; ?>
@@ -304,7 +304,7 @@ require_once __DIR__ . '/layout_header.php';
                                 <i class="bi bi-arrow-repeat me-1"></i> Check for Updates
                             </button>
                         </form>
-                        <form method="POST" class="m-0" onsubmit="return confirm('Download and apply latest HIS update from GitHub? A backup will be saved automatically.');">
+                        <form method="POST" class="m-0" onsubmit="return confirm('Download and apply the latest HIS software update? A backup will be saved automatically.');">
                             <input type="hidden" name="csrf" value="<?= htmlspecialchars($_SESSION['update_csrf']) ?>">
                             <input type="hidden" name="act" value="apply">
                             <button type="submit" class="btn btn-primary btn-sm fw-semibold">
