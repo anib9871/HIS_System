@@ -207,11 +207,35 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'get_prescription_template') {
     header('Content-Type: application/json; charset=utf-8');
     $template_id = (int)($_GET['template_id'] ?? 0);
     try {
-        $st = $tenant_pdo->prepare("SELECT template_id, template_name, default_symptoms, default_diagnosis, default_investigations, default_advice, follow_up_days, default_vitals, custom_fields_schema FROM prescription_template_master WHERE template_id = ? AND org_id = ? AND center_id = ? AND status = 1 LIMIT 1");
-        $st->execute([$template_id, $org_id, $center_id]);
-        $template = $st->fetch(PDO::FETCH_ASSOC);
+        // Ensure template vitals/advice/custom columns exist on older LAN databases
+        $tplCols = $tenant_pdo->query("SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'prescription_template_master'")->fetchAll(PDO::FETCH_COLUMN);
+        if (!in_array('default_advice', $tplCols, true)) {
+            try { $tenant_pdo->exec("ALTER TABLE prescription_template_master ADD COLUMN default_advice TEXT NULL AFTER default_investigations"); } catch (Throwable $ignored) {}
+        }
+        if (!in_array('default_vitals', $tplCols, true)) {
+            try { $tenant_pdo->exec("ALTER TABLE prescription_template_master ADD COLUMN default_vitals TEXT NULL AFTER follow_up_days"); } catch (Throwable $ignored) {}
+        }
+        if (!in_array('custom_fields_schema', $tplCols, true)) {
+            try { $tenant_pdo->exec("ALTER TABLE prescription_template_master ADD COLUMN custom_fields_schema LONGTEXT NULL"); } catch (Throwable $ignored) {}
+        }
 
-        if (!$template) { echo json_encode(['ok' => false, 'message' => 'PRESCRIPTION TEMPLATE NOT FOUND.']); exit; }
+        $st = $tenant_pdo->prepare("SELECT * FROM prescription_template_master WHERE template_id = ? AND org_id = ? AND (center_id = ? OR center_id = 0 OR center_id IS NULL) AND status = 1 LIMIT 1");
+        $st->execute([$template_id, $org_id, $center_id]);
+        $row = $st->fetch(PDO::FETCH_ASSOC);
+
+        if (!$row) { echo json_encode(['ok' => false, 'message' => 'PRESCRIPTION TEMPLATE NOT FOUND.']); exit; }
+
+        $template = [
+            'template_id'            => (int)$row['template_id'],
+            'template_name'          => (string)($row['template_name'] ?? ''),
+            'default_symptoms'       => $row['default_symptoms'] ?? '',
+            'default_diagnosis'      => $row['default_diagnosis'] ?? '',
+            'default_investigations' => $row['default_investigations'] ?? '',
+            'default_advice'         => $row['default_advice'] ?? '',
+            'follow_up_days'         => $row['follow_up_days'] ?? 0,
+            'default_vitals'         => $row['default_vitals'] ?? '',
+            'custom_fields_schema'   => $row['custom_fields_schema'] ?? '[]',
+        ];
 
         $st = $tenant_pdo->prepare("
             SELECT pti.item_id, pti.medicine_name, pti.dose, pti.duration, pti.quantity,
@@ -409,17 +433,38 @@ if ($selected_ipd_id > 0) {
         $pv->execute([$selected_ipd_id, $org_id, $center_id]);
         $past_rounds = $pv->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
-        // Automatically choose the active prescription template assigned to this patient's department.
-        // Department mapping takes priority; do not accidentally select another department's/doctor's template.
+        // Automatically choose the active prescription template by priority:
+        // 1) Patient's assigned doctor, 2) Patient's department, 3) General clinic template.
         try {
+            $ptDocId  = (int)($selected['doctor_id'] ?? 0);
+            $ptDeptId = (int)($selected['department_id'] ?? 0);
             $schemaStmt = $tenant_pdo->prepare("
                 SELECT template_id
                 FROM prescription_template_master
-                WHERE org_id = ? AND center_id = ? AND status = 1 AND department_id = ?
-                ORDER BY template_id DESC
+                WHERE org_id = ?
+                  AND (center_id = ? OR center_id = 0 OR center_id IS NULL)
+                  AND status = 1
+                  AND (
+                        (? > 0 AND doctor_id = ?)
+                     OR (? > 0 AND department_id = ? AND (doctor_id IS NULL OR doctor_id = 0))
+                     OR ((doctor_id IS NULL OR doctor_id = 0) AND (department_id IS NULL OR department_id = 0))
+                  )
+                ORDER BY
+                    CASE
+                        WHEN (? > 0 AND doctor_id = ?) THEN 1
+                        WHEN (? > 0 AND department_id = ? AND (doctor_id IS NULL OR doctor_id = 0)) THEN 2
+                        ELSE 3
+                    END ASC,
+                    template_id DESC
                 LIMIT 1
             ");
-            $schemaStmt->execute([$org_id, $center_id, (int)($selected['department_id'] ?? 0)]);
+            $schemaStmt->execute([
+                $org_id, $center_id,
+                $ptDocId, $ptDocId,
+                $ptDeptId, $ptDeptId,
+                $ptDocId, $ptDocId,
+                $ptDeptId, $ptDeptId
+            ]);
             if ($schemaRow = $schemaStmt->fetch(PDO::FETCH_ASSOC)) {
                 $selected_template_id = (int)$schemaRow['template_id'];
             }
@@ -429,8 +474,27 @@ if ($selected_ipd_id > 0) {
     }
 }
 
-// Fetch all templates for dropdown
-$prescription_templates = $tenant_pdo->query("SELECT template_id, template_name, doctor_id, department_id FROM prescription_template_master WHERE org_id = $org_id AND status = 1")->fetchAll();
+// Fetch all active templates for dropdown and build a label map for custom fields
+$ptStmt = $tenant_pdo->prepare("SELECT template_id, template_name, doctor_id, department_id, custom_fields_schema FROM prescription_template_master WHERE org_id = ? AND (center_id = ? OR center_id = 0 OR center_id IS NULL) AND status = 1 ORDER BY template_name ASC");
+$ptStmt->execute([$org_id, $center_id]);
+$prescription_templates = $ptStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+$custom_field_labels_map = [];
+foreach ($prescription_templates as $ptRow) {
+    $cfList = json_decode((string)($ptRow['custom_fields_schema'] ?? '[]'), true);
+    if (is_array($cfList)) {
+        foreach ($cfList as $cfIdx => $cfDef) {
+            if (!is_array($cfDef)) continue;
+            $cfKey = trim((string)($cfDef['field_id'] ?? ''));
+            if ($cfKey === '') {
+                $cfKey = strtolower(trim(preg_replace('/[^a-zA-Z0-9]+/', '_', (string)($cfDef['label'] ?? ('field_' . $cfIdx))), '_')) ?: ('field_' . $cfIdx);
+            }
+            $cfLabel = trim((string)($cfDef['label'] ?? ''));
+            if ($cfKey !== '' && $cfLabel !== '' && !isset($custom_field_labels_map[$cfKey])) {
+                $custom_field_labels_map[$cfKey] = strtoupper($cfLabel);
+            }
+        }
+    }
+}
 
 require_once __DIR__ . '/layout_header.php';
 ?>
@@ -448,6 +512,8 @@ input[type="number"], textarea { text-transform: none; }
 .dd-vital { border:1px solid #e5e7eb; border-radius:9px; padding:7px; min-height:66px; background:#fff; }
 .dd-vital label { font-size:9px; color:#64748b; font-weight:800; margin-bottom:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; display:block; }
 .dd-vital input { font-weight:800; }
+.dd-custom-field { border:1px solid #e5e7eb; border-radius:9px; padding:8px 10px; background:#fff; height:100%; }
+.dd-custom-field label { font-size:9px; color:#475569; font-weight:800; margin-bottom:4px; display:block; }
 
 .dd-medicine-row { border:1px solid #dfe5ec; border-radius:7px; padding:6px 6px 7px; margin-bottom:5px; background:#fafbfc; }
 .dd-medicine-row .form-label { font-size:7px !important; line-height:1.05; font-weight:800; margin:0 0 2px !important; color:#4b5563; display:block; }
@@ -616,10 +682,33 @@ input[type="number"], textarea { text-transform: none; }
 
                                         <!-- Notes -->
                                         <div style="font-size: 11px;">
-                                            <?php if($rnd['symptoms']): ?><strong>SYMPTOMS:</strong> <?= nl2br(htmlspecialchars($rnd['symptoms'])) ?><br><?php endif; ?>
-                                            <?php if($rnd['diagnosis']): ?><strong>DIAGNOSIS:</strong> <?= nl2br(htmlspecialchars($rnd['diagnosis'])) ?><br><?php endif; ?>
-                                            <?php if($rnd['doctor_notes']): ?><strong>NOTES:</strong> <?= nl2br(htmlspecialchars($rnd['doctor_notes'])) ?><br><?php endif; ?>
+                                            <?php if(!empty($rnd['symptoms'])): ?><strong>SYMPTOMS:</strong> <?= nl2br(htmlspecialchars($rnd['symptoms'])) ?><br><?php endif; ?>
+                                            <?php if(!empty($rnd['diagnosis'])): ?><strong>DIAGNOSIS:</strong> <?= nl2br(htmlspecialchars($rnd['diagnosis'])) ?><br><?php endif; ?>
+                                            <?php if(!empty($rnd['investigations'])): ?><strong>INVESTIGATIONS:</strong> <?= nl2br(htmlspecialchars($rnd['investigations'])) ?><br><?php endif; ?>
+                                            <?php if(!empty($rnd['advice'])): ?><strong>ADVICE:</strong> <?= nl2br(htmlspecialchars($rnd['advice'])) ?><br><?php endif; ?>
+                                            <?php if(!empty($rnd['doctor_notes'])): ?><strong>NOTES:</strong> <?= nl2br(htmlspecialchars($rnd['doctor_notes'])) ?><br><?php endif; ?>
                                         </div>
+                                        <?php
+                                            $cfValues = json_decode((string)($rnd['custom_fields_json'] ?? '{}'), true);
+                                            if (is_array($cfValues)):
+                                                $cfDisplay = [];
+                                                foreach ($cfValues as $cfKey => $cfVal) {
+                                                    $cfText = is_array($cfVal) ? implode(', ', array_filter(array_map('trim', $cfVal), fn($v) => $v !== '')) : trim((string)$cfVal);
+                                                    if ($cfText !== '') {
+                                                        $cfLabel = $custom_field_labels_map[$cfKey] ?? strtoupper(str_replace('_', ' ', (string)$cfKey));
+                                                        $cfDisplay[] = [$cfLabel, $cfText];
+                                                    }
+                                                }
+                                                if (!empty($cfDisplay)):
+                                        ?>
+                                            <div class="d-flex flex-wrap gap-2 mt-2 mb-1">
+                                                <?php foreach ($cfDisplay as [$cfLbl, $cfTxt]): ?>
+                                                    <span class="badge bg-info-subtle text-dark border border-info-subtle">
+                                                        <strong><?= htmlspecialchars($cfLbl) ?>:</strong> <?= htmlspecialchars($cfTxt) ?>
+                                                    </span>
+                                                <?php endforeach; ?>
+                                            </div>
+                                        <?php endif; endif; ?>
 
                                         <!-- Prescription -->
                                         <?php 
@@ -676,6 +765,7 @@ input[type="number"], textarea { text-transform: none; }
 <input type="hidden" name="patient_id" value="<?= $selected['patient_id'] ?>">
 <input type="hidden" id="prescription_items_json" name="prescription_items_json" value="[]">
 <input type="hidden" id="vitals_json" name="vitals_json" value="{}">
+<input type="hidden" id="custom_fields_values_json" name="custom_fields_values_json" value="{}">
 
 <!-- Hidden Fields for textareas -->
 <input type="hidden" name="symptoms" id="form_symptoms" value="">
@@ -690,10 +780,10 @@ input[type="number"], textarea { text-transform: none; }
             <div class="modal-header py-2 bg-light d-flex justify-content-between">
                 <h6 class="modal-title fw-bold" id="wardRoundModalTitle"><i class="bi bi-journal-medical text-primary me-2"></i>ADD NEW WARD ROUND NOTES</h6>
                 <div class="d-flex align-items-center gap-2">
-                    <select id="prescription_template_id" class="form-select form-select-sm border-primary fw-bold" style="width: 250px;" onchange="applyPrescriptionTemplate()">
+                    <select id="prescription_template_id" class="form-select form-select-sm border-primary fw-bold" style="width: 250px;" onchange="applyPrescriptionTemplate({ fromDropdown: true })">
                         <option value="">-- CHOOSE TEMPLATE --</option>
-                        <?php foreach ($prescription_templates as$pt): ?>
-                            <option value="<?= (int)$pt['template_id'] ?>" <?= ($selected_template_id == $pt['template_id']) ? 'selected' : '' ?>><?= htmlspecialchars($pt['template_name']) ?></option>
+                        <?php foreach ($prescription_templates as $pt): ?>
+                            <option value="<?= (int)$pt['template_id'] ?>" data-doctor-id="<?= (int)($pt['doctor_id'] ?? 0) ?>" data-department-id="<?= (int)($pt['department_id'] ?? 0) ?>" <?= ($selected_template_id == $pt['template_id']) ? 'selected' : '' ?>><?= htmlspecialchars($pt['template_name']) ?></option>
                         <?php endforeach; ?>
                     </select>
                     <button type="button" class="btn btn-sm btn-primary fw-bold" onclick="applyPrescriptionTemplate()"><i class="bi bi-cloud-download"></i></button>
@@ -780,6 +870,10 @@ input[type="number"], textarea { text-transform: none; }
                                 </div>
                             </div>
                         </div>
+                        <div id="customFieldsSection" class="mb-3 d-none">
+                            <div class="dd-section-title mb-2">SPECIALTY / TEMPLATE FIELDS</div>
+                            <div id="customFieldsContainer"></div>
+                        </div>
                         <div class="row g-2 mb-3" id="progressNotesSection">
                             <div class="col-12">
                                 <div class="dd-investigation-box">
@@ -850,15 +944,19 @@ let selectedData = { symptom: [], diagnosis: [], investigation: [], advice: [] }
 // When a prescription template is active, show only its configured clinical defaults.
 // null means no template filter has been applied yet.
 let activeTemplateOptions = null;
+let activeTemplateVitalsFilter = null;
+let activeTemplateMedicines = null;
 let lastAppliedTemplateId = '';
 let medicineList = [];
 
 document.addEventListener('DOMContentLoaded', function () {
-    // Load every active master once. Opening the modal must not re-apply a template
-    // or clear the doctor's current selections.
-    fetchMasters();
-    // Templates are applied only when the doctor explicitly clicks LOAD TEMPLATE.
-    // Opening the modal must not preselect clinical notes or append template medicines.
+    // Load active masters once, and pre-filter clinical workspace if a default template exists.
+    fetchMasters().then(() => {
+        const roundId = document.getElementById('round_id')?.value || '0';
+        if (roundId === '0' && departmentDefaultTemplateId > 0) {
+            selectAndApplyDepartmentTemplate();
+        }
+    });
     document.querySelectorAll('#combinedConsultationModal input[type="text"], #combinedConsultationModal textarea').forEach(field => {
         field.addEventListener('input', function () {
             const start = this.selectionStart; const end = this.selectionEnd;
@@ -876,8 +974,12 @@ function fetchMasters() {
         .then(data => {
             if (data.ok) {
                 allMasters = data;
-                populateDatalist('medicineMasterList', data.medicines, 'medicine_name');
-                renderVitalsForm();
+                populateDatalist(
+                    'medicineMasterList',
+                    activeTemplateMedicines !== null ? activeTemplateMedicines : (data.medicines || []),
+                    'medicine_name'
+                );
+                renderVitalsForm(activeTemplateVitalsFilter);
                 ['symptom','diagnosis','investigation','advice'].forEach(type => { renderChips(type); showMasterOptions(type); });
             }
             return data;
@@ -895,21 +997,147 @@ function populateDatalist(id, array, key) {
     });
 }
 
-function renderVitalsForm() {
+function normalizeVitalKeys(raw) {
+    if (raw === null || raw === undefined) return [];
+    let list = Array.isArray(raw) ? raw : [];
+    if (!Array.isArray(raw)) {
+        const text = String(raw).trim();
+        if (text) {
+            try {
+                const decoded = JSON.parse(text);
+                list = Array.isArray(decoded) ? decoded : Object.values(decoded || {});
+            } catch (e) {
+                list = text.split(/[\r\n,;|]+/);
+            }
+        }
+    }
+    return list.map(v => String(v || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')).filter(Boolean);
+}
+
+function getVitalFieldKey(v) {
+    let key = String(v.vital_key || ('vital_' + v.id)).trim().toLowerCase();
+    if (!v.vital_key) {
+        key = String(v.vital_name || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+    }
+    return key;
+}
+
+function renderVitalsForm(vitalFilterRaw = activeTemplateVitalsFilter, savedValues = null) {
     const vc = document.getElementById('vitalsContainer');
+    const section = document.getElementById('vitalsSection');
     if (!vc || !allMasters.vitals) return;
+
+    const currentValues = {};
+    vc.querySelectorAll('.vital-input').forEach(inp => {
+        const k = inp.getAttribute('data-key');
+        if (k) currentValues[k] = inp.value;
+    });
+    const valuesToUse = savedValues && typeof savedValues === 'object' ? savedValues : currentValues;
+
+    let vitalsToRender = allMasters.vitals || [];
+    if (vitalFilterRaw !== null) {
+        const allowedKeys = normalizeVitalKeys(vitalFilterRaw);
+        vitalsToRender = vitalsToRender.filter(v => {
+            const vk = getVitalFieldKey(v);
+            const vn = String(v.vital_name || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+            const hasSavedValue = savedValues && typeof savedValues === 'object' && String(savedValues[vk] ?? '').trim() !== '';
+            return allowedKeys.includes(vk) || (vn && allowedKeys.includes(vn)) || hasSavedValue;
+        });
+    }
+
     vc.innerHTML = '';
-    allMasters.vitals.forEach(v => {
-        let unitHtml = v.unit ? ` <span class="text-muted">(${v.unit})</span>` : '';
-        vc.innerHTML += `
-            <div class="col-md-3 col-sm-4 col-6">
-                <div class="dd-vital">
-                    <label>${v.vital_name}${unitHtml}</label>
-                    <input type="text" class="form-control form-control-sm text-uppercase vital-input border-0 bg-light" data-id="${v.id}" data-key="${v.vital_key}" placeholder="${v.placeholder || ''}">
-                </div>
+    if (!vitalsToRender.length) {
+        if (section) section.classList.add('d-none');
+        return;
+    }
+    if (section) section.classList.remove('d-none');
+
+    vitalsToRender.forEach(v => {
+        const vk = getVitalFieldKey(v);
+        const unitHtml = v.unit ? ` <span class="text-muted">(${escapeHtml(v.unit)})</span>` : '';
+        const existingVal = valuesToUse[vk] ?? '';
+        const col = document.createElement('div');
+        col.className = 'col-md-3 col-sm-4 col-6';
+        col.innerHTML = `
+            <div class="dd-vital">
+                <label>${escapeHtml(v.vital_name)}${unitHtml}</label>
+                <input type="text" class="form-control form-control-sm text-uppercase vital-input border-0 bg-light" data-id="${v.id}" data-key="${escapeHtml(vk)}" placeholder="${escapeHtml(v.placeholder || '')}">
             </div>
         `;
+        col.querySelector('input').value = existingVal;
+        vc.appendChild(col);
     });
+}
+
+function customFieldId(field, index) {
+    return String(field.field_id || String(field.label || 'field_' + index).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || ('field_' + index));
+}
+
+function renderCustomFields(schema, values = {}) {
+    const section = document.getElementById('customFieldsSection');
+    const wrap = document.getElementById('customFieldsContainer');
+    if (!wrap) return;
+    let fields = typeof schema === 'string'
+        ? (function () { try { return JSON.parse(schema || '[]'); } catch (e) { return []; } })()
+        : schema;
+    if (!Array.isArray(fields) || !fields.length) {
+        wrap.innerHTML = '';
+        if (section) section.classList.add('d-none');
+        syncCustomFields();
+        return;
+    }
+    if (section) section.classList.remove('d-none');
+    wrap.innerHTML = '<div class="row g-2" id="customFieldsGrid"></div>';
+    const grid = document.getElementById('customFieldsGrid');
+    const valObj = (values && typeof values === 'object') ? values : {};
+
+    fields.forEach((field, index) => {
+        const id = customFieldId(field, index);
+        const width = [4, 6, 12].includes(Number(field.grid_width)) ? Number(field.grid_width) : 6;
+        const value = valObj[id] !== undefined ? valObj[id] : (field.default_value || '');
+        const type = field.type || 'text';
+        const options = Array.isArray(field.options) ? field.options : [];
+        const reqAttr = field.required ? 'data-required="1"' : 'data-required="0"';
+        const reqLabel = escapeHtml(field.label || id);
+
+        const col = document.createElement('div');
+        col.className = `col-md-${width}`;
+        let control = '';
+        if (type === 'textarea') {
+            control = `<textarea class="form-control form-control-sm cf-value" data-field-id="${escapeHtml(id)}" data-field-label="${reqLabel}" ${reqAttr} rows="2">${escapeHtml(Array.isArray(value) ? value.join(', ') : value)}</textarea>`;
+        } else if (type === 'select') {
+            control = `<select class="form-select form-select-sm cf-value" data-field-id="${escapeHtml(id)}" data-field-label="${reqLabel}" ${reqAttr}><option value="">-- SELECT --</option>${options.map(o => `<option value="${escapeHtml(o)}" ${String(value) === String(o) ? 'selected' : ''}>${escapeHtml(o)}</option>`).join('')}</select>`;
+        } else if (type === 'multiselect') {
+            const vals = Array.isArray(value) ? value.map(String) : String(value || '').split(/[\r\n,]+/).map(v => v.trim()).filter(Boolean);
+            control = `<select class="form-select form-select-sm cf-value" data-field-id="${escapeHtml(id)}" data-field-label="${reqLabel}" ${reqAttr} multiple size="4">${options.map(o => `<option value="${escapeHtml(o)}" ${vals.includes(String(o)) ? 'selected' : ''}>${escapeHtml(o)}</option>`).join('')}</select>`;
+        } else {
+            control = `<input type="text" class="form-control form-control-sm cf-value text-uppercase" data-field-id="${escapeHtml(id)}" data-field-label="${reqLabel}" ${reqAttr} value="${escapeHtml(Array.isArray(value) ? value.join(', ') : value)}">`;
+        }
+        col.innerHTML = `<div class="dd-custom-field"><label class="form-label">${reqLabel}${field.required ? ' <span class="text-danger">*</span>' : ''}</label>${control}</div>`;
+        grid.appendChild(col);
+    });
+
+    wrap.querySelectorAll('.cf-value').forEach(el => {
+        el.addEventListener('input', syncCustomFields);
+        el.addEventListener('change', syncCustomFields);
+    });
+    syncCustomFields();
+}
+
+function collectCustomFieldValues() {
+    const values = {};
+    document.querySelectorAll('#customFieldsContainer .cf-value').forEach(el => {
+        const id = el.dataset.fieldId;
+        if (!id) return;
+        if (el.multiple) values[id] = Array.from(el.selectedOptions).map(o => o.value).filter(Boolean);
+        else values[id] = el.value.trim();
+    });
+    return values;
+}
+
+function syncCustomFields() {
+    const target = document.getElementById('custom_fields_values_json');
+    if (target) target.value = JSON.stringify(collectCustomFieldValues());
 }
 
 function masterSearchKey(e, type) {
@@ -1088,6 +1316,11 @@ async function saveQuickAdd(type) {
         const res = await fetch('?ajax=add_master', { method: 'POST', body: fd }).then(r => r.json());
         if (!res.ok) { Swal.fire('Error', res.message || 'Unable to add master.', 'error'); return; }
         const chosen = String(res.name || val).trim().toUpperCase();
+        if (activeTemplateOptions && Array.isArray(activeTemplateOptions[type])) {
+            if (!activeTemplateOptions[type].some(item => item.toLowerCase() === chosen.toLowerCase())) {
+                activeTemplateOptions[type].push(chosen);
+            }
+        }
         await fetchMasters();
         if (!selectedData[type].some(item => item.toLowerCase() === chosen.toLowerCase())) selectedData[type].push(chosen);
         renderChips(type);
@@ -1110,13 +1343,13 @@ function getSelectOptions(array, keyId, keyName, selectedVal = '') {
 function addMedicine(med = {}) {
     medicineList.push({
         id: Date.now() + Math.random(),
-        name: med.name || med.medicine_name || '',
+        name: med.name || med.master_medicine_name || med.medicine_name || '',
         strength: med.strength || '',
         generic: med.generic || med.generic_name || '',
-        freq: med.freq || med.frequency_name || '',
+        freq: med.freq || med.frequency_name || med.dose || '',
         unit: med.unit || med.unit_name || '',
         meal: med.meal || med.meal_name || '',
-        qty: med.qty || med.quantity || '',
+        qty: med.qty || med.quantity || med.default_qty || '',
         duration: med.duration || med.duration_name || ''
     });
     renderMedicineTable();
@@ -1249,23 +1482,72 @@ function parseTemplateClinicalValues(raw) {
 }
 
 function applyTemplateClinicalDefaults(template) {
-    // Template defaults are suggestions only. Never preselect clinical notes.
-    // A note appears in the selected chips and is saved only after doctor selection.
-    activeTemplateOptions = null;
+    if (!template) {
+        activeTemplateOptions = null;
+        ['symptomSection', 'diagnosisSection', 'investigationsSection', 'adviceSection', 'investigationAdviceRow', 'progressNotesSection'].forEach(id => {
+            document.getElementById(id)?.classList.remove('d-none');
+        });
+        ['symptom', 'diagnosis', 'investigation', 'advice'].forEach(type => {
+            const input = document.getElementById(type + 'Search');
+            if (input) input.value = '';
+            renderChips(type);
+            showMasterOptions(type);
+            document.getElementById(type + 'MasterOptions')?.classList.remove('show');
+        });
+        return;
+    }
+
+    // Restrict dropdown choices to only what is configured in the active template.
+    activeTemplateOptions = {
+        symptom: parseTemplateClinicalValues(template.default_symptoms),
+        diagnosis: parseTemplateClinicalValues(template.default_diagnosis),
+        investigation: parseTemplateClinicalValues(template.default_investigations),
+        advice: parseTemplateClinicalValues(template.default_advice)
+    };
+
+    const sectionMap = {
+        symptom: 'symptomSection',
+        diagnosis: 'diagnosisSection',
+        investigation: 'investigationsSection',
+        advice: 'adviceSection'
+    };
+
     ['symptom', 'diagnosis', 'investigation', 'advice'].forEach(type => {
+        const hasConfigured = activeTemplateOptions[type].length > 0;
+        const hasSaved = Array.isArray(selectedData[type]) && selectedData[type].length > 0;
+        document.getElementById(sectionMap[type])?.classList.toggle('d-none', !hasConfigured && !hasSaved);
+
         const input = document.getElementById(type + 'Search');
         if (input) input.value = '';
         renderChips(type);
         showMasterOptions(type);
         document.getElementById(type + 'MasterOptions')?.classList.remove('show');
     });
+
+    const invHidden = document.getElementById('investigationsSection')?.classList.contains('d-none');
+    const advHidden = document.getElementById('adviceSection')?.classList.contains('d-none');
+    document.getElementById('investigationAdviceRow')?.classList.toggle('d-none', Boolean(invHidden && advHidden));
 }
 
-// 🔴 THE APPEND MULTIPLE TEMPLATES FUNCTION
+function resetTemplateFilters() {
+    activeTemplateOptions = null;
+    activeTemplateVitalsFilter = null;
+    activeTemplateMedicines = null;
+    lastAppliedTemplateId = '';
+    applyTemplateClinicalDefaults(null);
+    renderVitalsForm(null);
+    renderCustomFields([], {});
+    populateDatalist('medicineMasterList', allMasters.medicines || [], 'medicine_name');
+}
+
 function applyPrescriptionTemplate(options = {}) {
     const tId = document.getElementById('prescription_template_id')?.value || '';
     if (!tId) {
-        if (!options.silent) Swal.fire('Template required', 'No prescription template is mapped to this patient\'s department.', 'warning');
+        if (options.fromDropdown) {
+            resetTemplateFilters();
+        } else if (!options.silent) {
+            Swal.fire('Template required', 'No prescription template is mapped to this patient\'s department.', 'warning');
+        }
         return Promise.resolve(false);
     }
 
@@ -1274,56 +1556,53 @@ function applyPrescriptionTemplate(options = {}) {
         .then(data => {
             if (!data.ok || !data.template) {
                 Swal.fire('Error', data.message || 'Template not found.', 'error');
-                return;
+                return false;
             }
 
             const t = data.template;
             lastAppliedTemplateId = String(tId);
 
-            // Template clinical defaults are not auto-selected. Only doctor-selected chips are saved.
+            // 1. Scope Clinical Notes strictly to this template and hide unconfigured empty boxes
             applyTemplateClinicalDefaults(t);
 
-            // IMPORTANT:
-            // A template is only a preset. It must never filter the active master lists,
-            // hide clinical sections, or erase patient-specific selections already entered.
-            ['symptomSection', 'diagnosisSection', 'investigationsSection',
-             'adviceSection', 'investigationAdviceRow', 'progressNotesSection'].forEach(id => {
-                document.getElementById(id)?.classList.remove('d-none');
-            });
+            // 2. Scope Vitals strictly to template's default_vitals (or keep non-empty saved vitals when editing)
+            activeTemplateVitalsFilter = t.default_vitals ?? '';
+            renderVitalsForm(activeTemplateVitalsFilter, options.savedVitals ?? null);
 
-            // Keep every active vital visible, regardless of which vitals were ticked
-            // in the selected template.
-            document.getElementById('vitalsSection')?.classList.toggle(
-                'd-none', !(allMasters.vitals && allMasters.vitals.length)
+            // 3. Render Custom Department Fields schema from template
+            let customSchema = [];
+            try { customSchema = JSON.parse(t.custom_fields_schema || '[]'); } catch (e) { customSchema = []; }
+            renderCustomFields(customSchema, options.savedCustomFields ?? {});
+
+            // 4. Scope Medicines list & datalist to template items
+            const templateItems = Array.isArray(t.items) ? t.items : [];
+            const templateMedOptions = templateItems.map(item => ({
+                medicine_name: item.master_medicine_name || item.medicine_name || ''
+            })).filter(m => m.medicine_name !== '');
+            activeTemplateMedicines = templateMedOptions.length > 0 ? templateMedOptions : null;
+            populateDatalist(
+                'medicineMasterList',
+                activeTemplateMedicines !== null ? activeTemplateMedicines : (allMasters.medicines || []),
+                'medicine_name'
             );
-            document.querySelectorAll('#vitalsContainer > div').forEach(el => el.classList.remove('d-none'));
 
-            // Keep the medicines tab available even when the template has no medicines.
+            if (!options.filterOnly) {
+                // Replace any previously template-loaded medicines when switching templates on a new round
+                medicineList = [];
+                templateItems.forEach(item => addMedicine(item));
+                renderMedicineTable();
+            }
+
             document.getElementById('meds-tab')?.closest('li')?.classList.remove('d-none');
             document.getElementById('meds-pane')?.classList.remove('d-none');
-
-            // Append template medicines without deleting medicines already entered.
-            // Clinical notes remain unselected until the doctor manually chooses them.
-            const existingMedicineKeys = new Set(medicineList.map(item =>
-                String(item.medicine_id || item.medicine_name || item.name || '').trim().toLowerCase()
-            ));
-            (Array.isArray(t.items) ? t.items : []).forEach(item => {
-                const key = String(item.medicine_id || item.master_medicine_name || item.medicine_name || '').trim().toLowerCase();
-                if (!key || !existingMedicineKeys.has(key)) {
-                    addMedicine(item);
-                    if (key) existingMedicineKeys.add(key);
-                }
-            });
-
-            // Rebuild datalists from the complete master response after applying a template.
-            populateDatalist('medicineMasterList', allMasters.medicines || [], 'medicine_name');
+            document.getElementById('progressNotesSection')?.classList.remove('d-none');
 
             syncPrescription();
             if (!options.silent) {
                 Swal.fire({
                     icon: 'success',
                     title: 'Template applied',
-                    text: 'Department template defaults loaded.',
+                    text: 'Template items loaded.',
                     timer: 1400,
                     showConfirmButton: false
                 });
@@ -1352,15 +1631,22 @@ function prepareNewWardRound() {
     renderMedicineTable();
     document.getElementById('prescription_template_id').value = '';
     activeTemplateOptions = null;
+    activeTemplateVitalsFilter = null;
+    activeTemplateMedicines = null;
     lastAppliedTemplateId = '';
+    renderCustomFields([], {});
     fetchMasters().then(() => {
         const select = document.getElementById('prescription_template_id');
         if (select && departmentDefaultTemplateId) {
             const exists = Array.from(select.options).some(option =>
                 option.value === String(departmentDefaultTemplateId)
             );
-            if (exists) select.value = String(departmentDefaultTemplateId);
+            if (exists) {
+                select.value = String(departmentDefaultTemplateId);
+                return applyPrescriptionTemplate({ silent: true });
+            }
         }
+        resetTemplateFilters();
     });
 }
 
@@ -1386,21 +1672,12 @@ function editWardRound(button) {
             investigation: splitSavedClinicalValues(round.investigations),
             advice: splitSavedClinicalValues(round.advice)
         };
-        ['symptom','diagnosis','investigation','advice'].forEach(type => {
-            renderChips(type);
-            const search = document.getElementById(type + 'Search');
-            if (search) search.value = '';
-            showMasterOptions(type);
-            document.getElementById(type + 'MasterOptions')?.classList.remove('show');
-        });
 
         let vitals = {};
         try { vitals = JSON.parse(round.vitals_json || '{}') || {}; } catch (e) {}
-        renderVitalsForm();
-        document.querySelectorAll('.vital-input').forEach(input => {
-            const key = input.getAttribute('data-key');
-            input.value = vitals[key] ?? '';
-        });
+
+        let customFields = {};
+        try { customFields = JSON.parse(round.custom_fields_json || '{}') || {}; } catch (e) {}
 
         let rx = [];
         try {
@@ -1414,16 +1691,21 @@ function editWardRound(button) {
         document.getElementById('doctor_notes').value = round.doctor_notes || '';
         document.getElementById('prescription_items_json').value = JSON.stringify(medicineList);
         document.getElementById('vitals_json').value = JSON.stringify(vitals);
-        // Keep the saved round exactly as recorded; do not append template defaults.
-        activeTemplateOptions = null;
-        lastAppliedTemplateId = '';
-        const templateSelect = document.getElementById('prescription_template_id');
-        if (templateSelect && departmentDefaultTemplateId) {
-            templateSelect.value = String(departmentDefaultTemplateId);
-        }
+        document.getElementById('custom_fields_values_json').value = JSON.stringify(customFields);
 
-        const modalEl = document.getElementById('combinedConsultationModal');
-        bootstrap.Modal.getOrCreateInstance(modalEl).show();
+        const templateSelect = document.getElementById('prescription_template_id');
+        const applyAfterLoad = (templateSelect && departmentDefaultTemplateId && Array.from(templateSelect.options).some(o => o.value === String(departmentDefaultTemplateId)))
+            ? (templateSelect.value = String(departmentDefaultTemplateId), applyPrescriptionTemplate({ silent: true, filterOnly: true, savedVitals: vitals, savedCustomFields: customFields }))
+            : Promise.resolve().then(() => {
+                resetTemplateFilters();
+                renderVitalsForm(null, vitals);
+                renderCustomFields([], customFields);
+            });
+
+        applyAfterLoad.then(() => {
+            const modalEl = document.getElementById('combinedConsultationModal');
+            bootstrap.Modal.getOrCreateInstance(modalEl).show();
+        });
     }).catch(() => Swal.fire('Error', 'Unable to load master data for editing.', 'error'));
 }
 
@@ -1443,6 +1725,21 @@ function copyPastNotes(jsonObj) {
 
 function prepareDoctorSave() {
     syncClinicalSummaries();
+    syncCustomFields();
+
+    const missingField = Array.from(document.querySelectorAll('#customFieldsContainer .cf-value[data-required="1"]')).find(el => {
+        if (el.closest('.d-none')) return false;
+        if (el.multiple) return el.selectedOptions.length === 0;
+        return el.value.trim() === '';
+    });
+    if (missingField) {
+        const label = missingField.dataset.fieldLabel || 'Required field';
+        const notesTab = document.querySelector('#notes-tab');
+        if (notesTab) bootstrap.Tab.getOrCreateInstance(notesTab).show();
+        Swal.fire({ icon: 'warning', title: 'Required Field', text: label + ' is required before saving.' });
+        return false;
+    }
+
     let vitals = {};
     document.querySelectorAll('.vital-input').forEach(inp => {
         if(inp.value.trim() !== '') vitals[inp.getAttribute('data-key')] = inp.value.trim();
