@@ -4,8 +4,13 @@ $page_title = "Discharge Summary Builder";
 require_once __DIR__ . '/../config/tenant_db.php';
 require_once __DIR__ . '/../config/alerts.php';
 require_once __DIR__ . '/../config/audit_helper.php';
+require_once __DIR__ . '/../config/discharge_template_helper.php';
 
 if (session_status() === PHP_SESSION_NONE) session_start();
+
+try {
+    his_ensure_discharge_template_schema($tenant_pdo);
+} catch (Throwable $e) {}
 
 $org_id = (int)($_SESSION['org_id'] ?? 1);
 $center_id = (int)($_SESSION['center_id'] ?? 1);
@@ -15,41 +20,73 @@ $auto_print = isset($_GET['print']) && $_GET['print'] == '1';
 $err = ''; $success = '';
 
 /* ==========================================================
+   AJAX: FETCH DISCHARGE TEMPLATE DEFINITION
+   ========================================================== */
+if (isset($_GET['ajax']) && $_GET['ajax'] === 'get_discharge_template') {
+    header('Content-Type: application/json; charset=utf-8');
+    $tid = (int)($_GET['template_id'] ?? 0);
+    try {
+        $st = $tenant_pdo->prepare("
+            SELECT *
+            FROM discharge_template_master
+            WHERE template_id = ?
+              AND org_id = ?
+              AND (center_id = ? OR center_id = 0 OR center_id IS NULL)
+              AND status = 1
+            LIMIT 1
+        ");
+        $st->execute([$tid, $org_id, $center_id]);
+        $row = $st->fetch(PDO::FETCH_ASSOC);
+        if (!$row) {
+            echo json_encode(['ok' => false, 'message' => 'Discharge template not found.']);
+            exit;
+        }
+        echo json_encode(['ok' => true, 'template' => his_decode_discharge_template($row)], JSON_UNESCAPED_UNICODE);
+    } catch (Throwable $e) {
+        echo json_encode(['ok' => false, 'message' => $e->getMessage()]);
+    }
+    exit;
+}
+
+/* ==========================================================
    SAVE DISCHARGE SUMMARY
    ========================================================== */
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_summary'])) {
     $ipd_id = (int)$_POST['ipd_id'];
     $patient_id = (int)$_POST['patient_id'];
     $doctor_id = (int)$_POST['doctor_id'];
+    $template_id = !empty($_POST['template_id']) ? (int)$_POST['template_id'] : null;
     $final_diagnosis = trim($_POST['final_diagnosis'] ?? '');
     $clinical_findings = trim($_POST['clinical_findings'] ?? '');
     $course_in_hospital = trim($_POST['course_in_hospital'] ?? '');
     $discharge_condition = trim($_POST['discharge_condition'] ?? 'Stable');
     $discharge_advice = trim($_POST['discharge_advice'] ?? '');
     $meds_json = trim($_POST['prescription_items_json'] ?? '[]');
+    $custom_fields_json = trim((string)($_POST['custom_fields_values_json'] ?? '{}'));
+    if ($custom_fields_json === '') $custom_fields_json = '{}';
     $follow_up_date = !empty($_POST['follow_up_date']) ? $_POST['follow_up_date'] : null;
 
     try {
         $tenant_pdo->beginTransaction();
-        $check = $tenant_pdo->prepare("SELECT id, final_diagnosis, clinical_findings, course_in_hospital, discharge_condition, discharge_advice, discharge_medications_json, follow_up_date FROM ipd_discharge_summary WHERE ipd_id = ? AND org_id = ? FOR UPDATE");
+        $check = $tenant_pdo->prepare("SELECT id, template_id, final_diagnosis, clinical_findings, course_in_hospital, discharge_condition, discharge_advice, discharge_medications_json, custom_fields_json, follow_up_date FROM ipd_discharge_summary WHERE ipd_id = ? AND org_id = ? FOR UPDATE");
         $check->execute([$ipd_id, $org_id]);
         $oldSummary = $check->fetch(PDO::FETCH_ASSOC) ?: null;
         if ($oldSummary) {
             $stmt = $tenant_pdo->prepare("
                 UPDATE ipd_discharge_summary 
-                SET final_diagnosis=?, clinical_findings=?, course_in_hospital=?, discharge_condition=?, discharge_advice=?, discharge_medications_json=?, follow_up_date=?
+                SET template_id=?, final_diagnosis=?, clinical_findings=?, course_in_hospital=?, discharge_condition=?, discharge_advice=?, discharge_medications_json=?, custom_fields_json=?, follow_up_date=?
                 WHERE ipd_id=? AND org_id=?
             ");
-            $stmt->execute([$final_diagnosis, $clinical_findings, $course_in_hospital, $discharge_condition, $discharge_advice, $meds_json, $follow_up_date, $ipd_id, $org_id]);
+            $stmt->execute([$template_id, $final_diagnosis, $clinical_findings, $course_in_hospital, $discharge_condition, $discharge_advice, $meds_json, $custom_fields_json, $follow_up_date, $ipd_id, $org_id]);
         } else {
             $stmt = $tenant_pdo->prepare("
                 INSERT INTO ipd_discharge_summary 
-                (org_id, center_id, ipd_id, patient_id, doctor_id, final_diagnosis, clinical_findings, course_in_hospital, discharge_condition, discharge_advice, discharge_medications_json, follow_up_date, created_by) 
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (org_id, center_id, ipd_id, patient_id, doctor_id, template_id, final_diagnosis, clinical_findings, course_in_hospital, discharge_condition, discharge_advice, discharge_medications_json, custom_fields_json, follow_up_date, created_by) 
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ");
-            $stmt->execute([$org_id, $center_id, $ipd_id, $patient_id, $doctor_id, $final_diagnosis, $clinical_findings, $course_in_hospital, $discharge_condition, $discharge_advice, $meds_json, $follow_up_date, $user_id]);
+            $stmt->execute([$org_id, $center_id, $ipd_id, $patient_id, $doctor_id, $template_id, $final_diagnosis, $clinical_findings, $course_in_hospital, $discharge_condition, $discharge_advice, $meds_json, $custom_fields_json, $follow_up_date, $user_id]);
         }
-        $summaryFields=['final_diagnosis'=>$final_diagnosis,'clinical_findings'=>$clinical_findings,'course_in_hospital'=>$course_in_hospital,'discharge_condition'=>$discharge_condition,'discharge_advice'=>$discharge_advice,'discharge_medications_json'=>$meds_json,'follow_up_date'=>$follow_up_date];
+        $summaryFields=['template_id'=>$template_id,'final_diagnosis'=>$final_diagnosis,'clinical_findings'=>$clinical_findings,'course_in_hospital'=>$course_in_hospital,'discharge_condition'=>$discharge_condition,'discharge_advice'=>$discharge_advice,'discharge_medications_json'=>$meds_json,'custom_fields_json'=>$custom_fields_json,'follow_up_date'=>$follow_up_date];
         $summaryChanges=[]; foreach($summaryFields as $f=>$v){$ov=$oldSummary[$f]??null;if($ov!=$v)$summaryChanges[]=['field_name'=>$f,'old_value'=>$ov,'new_value'=>$v];}
         audit_log_event($tenant_pdo, ['org_id'=>$org_id,'center_id'=>$center_id,'user_id'=>$user_id,'action_type'=>$oldSummary?'UPDATE':'INSERT','module_name'=>'IPD DISCHARGE SUMMARY','table_name'=>'ipd_discharge_summary','record_id'=>$ipd_id,'patient_id'=>$patient_id,'transaction_id'=>$ipd_id,'reason'=>trim((string)($_POST['audit_reason']??'Discharge summary saved')),'changes'=>$summaryChanges]);
         $tenant_pdo->commit();
@@ -95,6 +132,26 @@ $rx_items = [];
 $total_charges = 0;
 $advance_paid = 0;
 $balance_due = 0;
+$discharge_templates = [];
+$active_template_id = 0;
+$active_template_data = null;
+$saved_custom_fields = [];
+$has_saved_summary = false;
+
+try {
+    $tplStmt = $tenant_pdo->prepare("
+        SELECT dtm.template_id, dtm.template_name, dtm.department_id, dtm.doctor_id, d.dept_name, doc.full_name AS doctor_name
+        FROM discharge_template_master dtm
+        LEFT JOIN master_departments d ON d.id = dtm.department_id
+        LEFT JOIN master_doctors doc ON doc.id = dtm.doctor_id
+        WHERE dtm.org_id = ?
+          AND (dtm.center_id = ? OR dtm.center_id = 0 OR dtm.center_id IS NULL)
+          AND dtm.status = 1
+        ORDER BY dtm.template_name ASC
+    ");
+    $tplStmt->execute([$org_id, $center_id]);
+    $discharge_templates = $tplStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+} catch (Throwable $e) {}
 
 if ($selected_ipd_id > 0) {
     foreach ($patients_list as $pt) {
@@ -106,6 +163,37 @@ if ($selected_ipd_id > 0) {
         $sStmt = $tenant_pdo->prepare("SELECT * FROM ipd_discharge_summary WHERE ipd_id = ? AND org_id = ? LIMIT 1");
         $sStmt->execute([$selected_ipd_id, $org_id]);
         $summary_data = $sStmt->fetch(PDO::FETCH_ASSOC);
+        $has_saved_summary = !empty($summary_data['id']);
+
+        if ($has_saved_summary) {
+            $active_template_id = (int)($summary_data['template_id'] ?? 0);
+            $decCf = json_decode((string)($summary_data['custom_fields_json'] ?? '{}'), true);
+            if (is_array($decCf)) $saved_custom_fields = $decCf;
+        } else {
+            $active_template_id = his_match_discharge_template_id(
+                $tenant_pdo,
+                $org_id,
+                $center_id,
+                (int)($selected['doctor_id'] ?? 0),
+                (int)($selected['department_id'] ?? 0)
+            );
+        }
+
+        if ($active_template_id > 0) {
+            $atStmt = $tenant_pdo->prepare("
+                SELECT *
+                FROM discharge_template_master
+                WHERE template_id = ? AND org_id = ? AND (center_id = ? OR center_id = 0 OR center_id IS NULL)
+                LIMIT 1
+            ");
+            $atStmt->execute([$active_template_id, $org_id, $center_id]);
+            $atRow = $atStmt->fetch(PDO::FETCH_ASSOC);
+            if ($atRow) {
+                $active_template_data = his_decode_discharge_template($atRow);
+            } else {
+                $active_template_id = 0;
+            }
+        }
 
         if ($summary_data && !empty($summary_data['discharge_medications_json'])) {
             $dec = json_decode($summary_data['discharge_medications_json'], true);
@@ -234,7 +322,9 @@ input[type="date"], textarea { text-transform: none; }
     .print-signatures > div { width: 42% !important; text-align: center !important; }
     .print-signatures hr { border: 0 !important; border-top: 1px solid #64748b !important; margin: 0 0 6px !important; }
     .print-signatures span { color: #334155 !important; font-size: 7.5pt !important; font-weight: 700 !important; letter-spacing: .3px; }
-    .auto-resize, .print-med-container, .print-bill-container, .print-signatures { page-break-inside: avoid; }
+    .auto-resize, .print-med-container, .print-bill-container, .print-signatures, .print-footer-note { page-break-inside: avoid; }
+    .d-none { display: none !important; }
+    .print-footer-note { border: 1px dashed #94a3b8; background: #f8fafc !important; padding: 7px 10px; border-radius: 4px; font-size: 8.5pt; color: #1e293b; margin-top: 12px; }
 }
 </style>
 
@@ -245,9 +335,14 @@ input[type="date"], textarea { text-transform: none; }
         <?php if(!$selected): ?>
             <!-- LIST VIEW (WHEN NO PATIENT IS SELECTED) -->
             <div class="card border-0 shadow-sm mt-3">
-                <div class="card-header bg-white py-2 px-3 border-bottom d-flex justify-content-between align-items-center">
+                <div class="card-header bg-white py-2 px-3 border-bottom d-flex flex-wrap justify-content-between align-items-center gap-2">
                     <h6 class="mb-0 fw-bold text-dark small"><i class="bi bi-list-check text-primary me-2"></i>ALL DISCHARGE SUMMARIES</h6>
-                    <input type="text" id="summarySearch" class="form-control form-control-sm w-25 compact-input" placeholder="SEARCH PATIENT OR IPD NO...">
+                    <div class="d-flex align-items-center gap-2">
+                        <input type="text" id="summarySearch" class="form-control form-control-sm compact-input" style="width: 240px;" placeholder="SEARCH PATIENT OR IPD NO...">
+                        <a href="discharge_template_master.php" class="btn btn-sm btn-outline-primary fw-bold text-nowrap" style="font-size: 11px;">
+                            <i class="bi bi-layout-text-window-reverse me-1"></i> TEMPLATES
+                        </a>
+                    </div>
                 </div>
                 <div class="card-body p-0">
                     <div class="table-responsive" style="max-height: 75vh; overflow-y: auto;">
@@ -313,16 +408,38 @@ input[type="date"], textarea { text-transform: none; }
         <?php else: ?>
             <!-- SUMMARY BUILDER VIEW -->
             <div class="card border-0 shadow-sm mb-3 mt-3">
-                <div class="card-header bg-white py-2 px-3 border-bottom d-flex justify-content-between align-items-center print-hide">
+                <div class="card-header bg-white py-2 px-3 border-bottom d-flex flex-wrap justify-content-between align-items-center gap-2 print-hide">
                     <h6 class="mb-0 fw-bold text-dark small"><i class="bi bi-journal-medical text-primary me-2"></i>DISCHARGE SUMMARY BUILDER</h6>
-                    <a href="ipd_discharge_summary.php" class="btn btn-sm btn-outline-dark fw-bold px-3 py-1" style="font-size: 11px;"><i class="bi bi-arrow-left me-1"></i> BACK TO LIST</a>
+                    <div class="d-flex flex-wrap align-items-center gap-2">
+                        <div class="input-group input-group-sm" style="width: auto;">
+                            <span class="input-group-text bg-light fw-bold" style="font-size: 10px;">TEMPLATE</span>
+                            <select id="discharge_template_id" class="form-select form-select-sm fw-semibold" style="max-width: 240px; font-size: 11px;" onchange="onTemplateDropdownChange()">
+                                <option value="">-- DEFAULT STANDARD FORMAT --</option>
+                                <?php foreach ($discharge_templates as $dt): ?>
+                                    <?php
+                                        $scopeTag = !empty($dt['doctor_name'])
+                                            ? ('Dr. ' . $dt['doctor_name'])
+                                            : (!empty($dt['dept_name']) ? $dt['dept_name'] : 'General');
+                                    ?>
+                                    <option value="<?= (int)$dt['template_id'] ?>" <?= ($active_template_id === (int)$dt['template_id']) ? 'selected' : '' ?>>
+                                        <?= htmlspecialchars($dt['template_name'] . ' (' . $scopeTag . ')') ?>
+                                    </option>
+                                <?php endforeach; ?>
+                            </select>
+                            <button type="button" class="btn btn-outline-primary fw-bold" style="font-size: 10px;" onclick="onTemplateDropdownChange(true)">APPLY</button>
+                        </div>
+                        <a href="discharge_template_master.php" class="btn btn-sm btn-outline-secondary fw-bold px-2 py-1" style="font-size: 11px;" title="Create or edit custom discharge templates">
+                            <i class="bi bi-layout-text-window-reverse me-1"></i> MANAGE TEMPLATES
+                        </a>
+                        <a href="ipd_discharge_summary.php" class="btn btn-sm btn-outline-dark fw-bold px-3 py-1" style="font-size: 11px;"><i class="bi bi-arrow-left me-1"></i> BACK TO LIST</a>
+                    </div>
                 </div>
                 <div class="card-body p-4">
                     
                     <!-- HOSPITAL PRINT HEADER -->
                     <div class="print-only invoice-header">
                         <h2><?= htmlspecialchars($_SESSION['org_name'] ?? 'HOSPITAL') ?></h2>
-                        <h6>CLINICAL DISCHARGE SUMMARY</h6>
+                        <h6 id="printDocumentTitle"><?= htmlspecialchars($active_template_data['document_title'] ?? 'CLINICAL DISCHARGE SUMMARY') ?></h6>
                         <div style="font-size:8pt;color:#64748b;margin-top:5px;font-weight:600;">INPATIENT CARE &amp; MEDICAL RECORD</div>
                     </div>
 
@@ -349,35 +466,37 @@ input[type="date"], textarea { text-transform: none; }
                         </div>
                     </div>
 
-                    <form method="POST" id="dischargeForm">
+                    <form method="POST" id="dischargeForm" onsubmit="return prepareDischargeSave();">
                         <input type="hidden" name="save_summary" value="1">
                         <input type="hidden" name="ipd_id" value="<?= $selected_ipd_id ?>">
                         <input type="hidden" name="patient_id" value="<?= $selected['patient_id'] ?>">
                         <input type="hidden" name="doctor_id" value="<?= $selected['doctor_id'] ?: $user_id ?>">
+                        <input type="hidden" id="form_template_id" name="template_id" value="<?= $active_template_id > 0 ? (int)$active_template_id : '' ?>">
                         <input type="hidden" id="prescription_items_json" name="prescription_items_json" value="<?= htmlspecialchars(json_encode($rx_items)) ?>">
+                        <input type="hidden" id="custom_fields_values_json" name="custom_fields_values_json" value="<?= htmlspecialchars(json_encode($saved_custom_fields, JSON_UNESCAPED_UNICODE), ENT_QUOTES) ?>">
 
-                        <div class="row g-4">
-                            <div class="col-md-6">
+                        <div class="row g-4" id="standardSectionsGrid">
+                            <div class="col-md-6" id="secWrap_final_diagnosis">
                                 <label class="form-label">FINAL DIAGNOSIS *</label>
-                                <textarea name="final_diagnosis" class="form-control text-uppercase auto-resize" rows="2" required placeholder="E.G. ACUTE APPENDICITIS"><?= htmlspecialchars($summary_data['final_diagnosis'] ?? '') ?></textarea>
+                                <textarea name="final_diagnosis" id="final_diagnosis" class="form-control text-uppercase auto-resize" rows="2" required placeholder="E.G. ACUTE APPENDICITIS"><?= htmlspecialchars($summary_data['final_diagnosis'] ?? '') ?></textarea>
                             </div>
-                            <div class="col-md-6">
+                            <div class="col-md-6" id="secWrap_clinical_findings">
                                 <label class="form-label">CLINICAL FINDINGS (ON ADMISSION)</label>
-                                <textarea name="clinical_findings" class="form-control text-uppercase auto-resize" rows="2" placeholder="PRESENTING COMPLAINTS AND INITIAL VITALS..."><?= htmlspecialchars($summary_data['clinical_findings'] ?? '') ?></textarea>
+                                <textarea name="clinical_findings" id="clinical_findings" class="form-control text-uppercase auto-resize" rows="2" placeholder="PRESENTING COMPLAINTS AND INITIAL VITALS..."><?= htmlspecialchars($summary_data['clinical_findings'] ?? '') ?></textarea>
                             </div>
                             
-                            <div class="col-md-12">
+                            <div class="col-md-12" id="secWrap_course_in_hospital">
                                 <label class="form-label">COURSE IN HOSPITAL *</label>
-                                <textarea name="course_in_hospital" class="form-control text-uppercase auto-resize" rows="3" required placeholder="DETAIL THE TREATMENT GIVEN, SURGERIES PERFORMED, AND PATIENT'S RESPONSE..."><?= htmlspecialchars($summary_data['course_in_hospital'] ?? '') ?></textarea>
+                                <textarea name="course_in_hospital" id="course_in_hospital" class="form-control text-uppercase auto-resize" rows="3" required placeholder="DETAIL THE TREATMENT GIVEN, SURGERIES PERFORMED, AND PATIENT'S RESPONSE..."><?= htmlspecialchars($summary_data['course_in_hospital'] ?? '') ?></textarea>
                             </div>
 
-                            <div class="col-md-6">
+                            <div class="col-md-6" id="secWrap_discharge_advice">
                                 <label class="form-label">DISCHARGE ADVICE / DIET</label>
-                                <textarea name="discharge_advice" class="form-control text-uppercase auto-resize" rows="2" placeholder="E.G. SOFT DIET, AVOID HEAVY LIFTING..."><?= htmlspecialchars($summary_data['discharge_advice'] ?? '') ?></textarea>
+                                <textarea name="discharge_advice" id="discharge_advice" class="form-control text-uppercase auto-resize" rows="2" placeholder="E.G. SOFT DIET, AVOID HEAVY LIFTING..."><?= htmlspecialchars($summary_data['discharge_advice'] ?? '') ?></textarea>
                             </div>
-                            <div class="col-md-3">
+                            <div class="col-md-3" id="secWrap_discharge_condition">
                                 <label class="form-label">DISCHARGE CONDITION *</label>
-                                <select name="discharge_condition" class="form-select text-uppercase fw-bold" required>
+                                <select name="discharge_condition" id="discharge_condition" class="form-select text-uppercase fw-bold" required>
                                     <?php $cond = $summary_data['discharge_condition'] ?? 'Stable/Cured'; ?>
                                     <option value="Stable/Cured" <?= $cond=='Stable/Cured'?'selected':'' ?>>STABLE / CURED</option>
                                     <option value="LAMA" <?= $cond=='LAMA'?'selected':'' ?>>LAMA (LEFT AGAINST MEDICAL ADVICE)</option>
@@ -386,15 +505,20 @@ input[type="date"], textarea { text-transform: none; }
                                     <option value="Death" <?= $cond=='Death'?'selected':'' ?>>DEATH</option>
                                 </select>
                             </div>
-                            <div class="col-md-3">
+                            <div class="col-md-3" id="secWrap_follow_up_date">
                                 <label class="form-label">FOLLOW UP DATE</label>
                                 <?php 
                                     $fu_date = $summary_data['follow_up_date'] ?? ''; 
                                     $display_date = $fu_date ? date('d-M-Y', strtotime($fu_date)) : '';
                                 ?>
-                                <input type="date" name="follow_up_date" class="form-control print-hide" value="<?= htmlspecialchars($fu_date) ?>">
-                                <div class="print-only fw-bold mt-1"><?= $display_date ?></div>
+                                <input type="date" name="follow_up_date" id="follow_up_date" class="form-control print-hide" value="<?= htmlspecialchars($fu_date) ?>">
+                                <div class="print-only fw-bold mt-1" id="printFollowUpDate"><?= $display_date ?></div>
                             </div>
+                        </div>
+
+                        <!-- CUSTOM TEMPLATE FIELDS -->
+                        <div class="row g-4 mt-1 d-none" id="secWrap_custom_fields">
+                            <div class="col-12" id="customFieldsContainer"></div>
                         </div>
 
                         <!-- DISCHARGE MEDICATIONS (MASTER SEARCH LIST) -->
@@ -404,7 +528,7 @@ input[type="date"], textarea { text-transform: none; }
                             <?php endforeach; ?>
                         </datalist>
 
-                        <div class="mt-4 border rounded p-3 bg-light print-med-container">
+                        <div class="mt-4 border rounded p-3 bg-light print-med-container" id="secWrap_medications">
                             <h6 class="fw-bold text-dark small mb-2"><i class="bi bi-capsule text-primary me-2"></i>DISCHARGE MEDICATIONS (TO TAKE AT HOME)</h6>
                             <div class="row g-2 mb-2 add-med-section print-hide">
                                 <div class="col-md-4">
@@ -429,7 +553,7 @@ input[type="date"], textarea { text-transform: none; }
                         </div>
                         
                         <!-- BILLING SUMMARY SECTION -->
-                        <div class="mt-4 border rounded p-3 bg-light print-bill-container">
+                        <div class="mt-4 border rounded p-3 bg-light print-bill-container" id="secWrap_billing_summary">
                             <h6 class="fw-bold text-dark small mb-2"><i class="bi bi-receipt text-primary me-2"></i>BILLING SUMMARY</h6>
                             <div class="row g-3">
                                 <div class="col-md-4 col-4 text-center">
@@ -447,8 +571,11 @@ input[type="date"], textarea { text-transform: none; }
                             </div>
                         </div>
                         
+                        <!-- TEMPLATE FOOTER / EMERGENCY NOTE -->
+                        <div id="printFooterNote" class="mt-3 p-2 rounded border bg-warning-subtle text-dark small print-footer-note d-none"></div>
+
                         <!-- PRINT SIGNATURE AREA (ONLY IN PRINT) -->
-                        <div class="print-only print-signatures">
+                        <div class="print-only print-signatures" id="secWrap_signatures">
                             <div>
                                 <hr>
                                 <span>DOCTOR'S SIGNATURE</span>
@@ -540,12 +667,35 @@ function autoResizeTextarea(textarea) {
 
 document.addEventListener('DOMContentLoaded', function() {
     renderMedicineTable();
-    
+
     // Auto-resize all textareas
     document.querySelectorAll('.auto-resize').forEach(textarea => {
         autoResizeTextarea(textarea);
         textarea.addEventListener('input', function() { autoResizeTextarea(this); });
     });
+
+    // Keep print follow-up display synced when date changes
+    document.getElementById('follow_up_date')?.addEventListener('change', function() {
+        syncPrintFollowUp(this.value);
+    });
+
+    // Initialize selected or auto-matched discharge template
+    if (ACTIVE_TEMPLATE_DATA && ACTIVE_TEMPLATE_DATA.template_id) {
+        applyTemplatePayload(ACTIVE_TEMPLATE_DATA, {
+            fillEmptyOnly: !HAS_SAVED_SUMMARY,
+            layoutOnly: HAS_SAVED_SUMMARY,
+            savedCustomFields: SAVED_CUSTOM_FIELDS
+        });
+    } else if (Object.keys(SAVED_CUSTOM_FIELDS || {}).length > 0) {
+        // Fallback if summary has saved custom fields even if template was deactivated/removed
+        const fallbackSchema = Object.keys(SAVED_CUSTOM_FIELDS).map(k => ({
+            field_id: k,
+            label: k.replace(/^cf_/, '').replace(/_/g, ' ').toUpperCase(),
+            type: 'textarea',
+            grid_width: 6
+        }));
+        renderCustomFields(fallbackSchema, SAVED_CUSTOM_FIELDS);
+    }
 
     // Table Search Filter
     document.getElementById('summarySearch')?.addEventListener('keyup', function() {
@@ -557,6 +707,268 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     });
 });
+
+const ACTIVE_TEMPLATE_DATA = <?= json_encode($active_template_data, JSON_UNESCAPED_UNICODE) ?>;
+const SAVED_CUSTOM_FIELDS = <?= json_encode($saved_custom_fields, JSON_UNESCAPED_UNICODE) ?>;
+const HAS_SAVED_SUMMARY = <?= $has_saved_summary ? 'true' : 'false' ?>;
+
+function escHtml(val) {
+    return String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+function syncPrintFollowUp(dateStr) {
+    const out = document.getElementById('printFollowUpDate');
+    if (!out) return;
+    if (!dateStr) { out.textContent = ''; return; }
+    const d = new Date(dateStr + 'T00:00:00');
+    if (isNaN(d.getTime())) { out.textContent = dateStr; return; }
+    const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    out.textContent = String(d.getDate()).padStart(2, '0') + '-' + months[d.getMonth()] + '-' + d.getFullYear();
+}
+
+function customFieldId(field, index) {
+    return String(field.field_id || String(field.label || 'field_' + index).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || ('cf_field_' + index));
+}
+
+function renderCustomFields(schema, values = {}) {
+    const wrap = document.getElementById('secWrap_custom_fields');
+    const container = document.getElementById('customFieldsContainer');
+    if (!wrap || !container) return;
+
+    const fields = Array.isArray(schema) ? schema : [];
+    if (!fields.length) {
+        container.innerHTML = '';
+        wrap.classList.add('d-none');
+        syncCustomFields();
+        return;
+    }
+
+    wrap.classList.remove('d-none');
+    container.innerHTML = '<div class="row g-4" id="customFieldsGrid"></div>';
+    const grid = document.getElementById('customFieldsGrid');
+    const valObj = (values && typeof values === 'object') ? values : {};
+
+    fields.forEach((field, index) => {
+        const id = customFieldId(field, index);
+        const width = [4, 6, 12].includes(Number(field.grid_width)) ? Number(field.grid_width) : 6;
+        const colClass = width === 12 ? 'col-md-12' : (width === 4 ? 'col-md-4' : 'col-md-6');
+        const value = valObj[id] !== undefined ? valObj[id] : (field.default_value || '');
+        const type = field.type || 'text';
+        const options = Array.isArray(field.options) ? field.options : [];
+        const label = String(field.label || id);
+        const reqFlag = field.required ? '1' : '0';
+
+        const col = document.createElement('div');
+        col.className = colClass;
+        let control = '';
+        if (type === 'textarea') {
+            control = `<textarea class="form-control text-uppercase auto-resize cf-value" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}" rows="2">${escHtml(Array.isArray(value) ? value.join(', ') : value)}</textarea>`;
+        } else if (type === 'select') {
+            control = `<select class="form-select text-uppercase cf-value" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}"><option value="">-- SELECT --</option>${options.map(o => `<option value="${escHtml(o)}" ${String(value) === String(o) ? 'selected' : ''}>${escHtml(o)}</option>`).join('')}</select>`;
+        } else if (type === 'multiselect') {
+            const vals = Array.isArray(value) ? value.map(String) : String(value || '').split(/[\r\n,]+/).map(v => v.trim()).filter(Boolean);
+            control = `
+                <select class="form-select text-uppercase cf-value print-hide" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}" multiple size="3">${options.map(o => `<option value="${escHtml(o)}" ${vals.includes(String(o)) ? 'selected' : ''}>${escHtml(o)}</option>`).join('')}</select>
+                <div class="print-only form-control cf-multiselect-print">${escHtml(vals.join(', '))}</div>
+            `;
+        } else {
+            control = `<input type="text" class="form-control text-uppercase cf-value" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}" value="${escHtml(Array.isArray(value) ? value.join(', ') : value)}">`;
+        }
+
+        col.innerHTML = `<label class="form-label">${escHtml(label)}${field.required ? ' *' : ''}</label>${control}`;
+        grid.appendChild(col);
+    });
+
+    container.querySelectorAll('.cf-value').forEach(el => {
+        if (el.classList.contains('auto-resize')) {
+            autoResizeTextarea(el);
+            el.addEventListener('input', () => { autoResizeTextarea(el); syncCustomFields(); });
+        } else {
+            el.addEventListener('input', syncCustomFields);
+            el.addEventListener('change', () => {
+                if (el.multiple) {
+                    const prt = el.parentElement?.querySelector('.cf-multiselect-print');
+                    if (prt) prt.textContent = Array.from(el.selectedOptions).map(o => o.value).filter(Boolean).join(', ');
+                }
+                syncCustomFields();
+            });
+        }
+    });
+    syncCustomFields();
+}
+
+function collectCustomFieldValues() {
+    const values = {};
+    document.querySelectorAll('#customFieldsContainer .cf-value').forEach(el => {
+        const id = el.dataset.fieldId;
+        if (!id) return;
+        if (el.multiple) values[id] = Array.from(el.selectedOptions).map(o => o.value).filter(Boolean);
+        else values[id] = el.value.trim();
+    });
+    return values;
+}
+
+function syncCustomFields() {
+    const target = document.getElementById('custom_fields_values_json');
+    if (target) target.value = JSON.stringify(collectCustomFieldValues());
+}
+
+const STANDARD_SECTION_REQUIRED_FIELDS = {
+    final_diagnosis: 'final_diagnosis',
+    course_in_hospital: 'course_in_hospital',
+    discharge_condition: 'discharge_condition'
+};
+
+function applySectionVisibility(visMap) {
+    const sections = ['final_diagnosis','clinical_findings','course_in_hospital','discharge_advice','discharge_condition','follow_up_date','medications','billing_summary','signatures'];
+    sections.forEach(key => {
+        const wrap = document.getElementById('secWrap_' + key);
+        const show = !visMap || visMap[key] !== false;
+        if (wrap) wrap.classList.toggle('d-none', !show);
+        const reqId = STANDARD_SECTION_REQUIRED_FIELDS[key];
+        if (reqId) {
+            const ctrl = document.getElementById(reqId);
+            if (ctrl) ctrl.required = show;
+        }
+    });
+}
+
+function applyTemplatePayload(t, opts = {}) {
+    const hiddenTpl = document.getElementById('form_template_id');
+    if (hiddenTpl) hiddenTpl.value = String(t.template_id || '');
+
+    const titleEl = document.getElementById('printDocumentTitle');
+    if (titleEl) titleEl.textContent = t.document_title || 'CLINICAL DISCHARGE SUMMARY';
+
+    const footerEl = document.getElementById('printFooterNote');
+    if (footerEl) {
+        if (t.footer_note && t.footer_note.trim() !== '') {
+            footerEl.innerHTML = '<strong>NOTE:</strong> ' + escHtml(t.footer_note.trim());
+            footerEl.classList.remove('d-none');
+        } else {
+            footerEl.innerHTML = '';
+            footerEl.classList.add('d-none');
+        }
+    }
+
+    applySectionVisibility(t.visible_sections || {});
+
+    const currentCf = opts.savedCustomFields
+        ? opts.savedCustomFields
+        : (opts.overwrite ? {} : collectCustomFieldValues());
+    renderCustomFields(t.custom_fields_schema || [], currentCf);
+
+    if (opts.layoutOnly) return;
+
+    const applyField = (elId, newVal) => {
+        const el = document.getElementById(elId);
+        if (!el || !newVal) return;
+        if (opts.overwrite || (opts.fillEmptyOnly && el.value.trim() === '')) {
+            el.value = newVal;
+            if (el.classList.contains('auto-resize')) autoResizeTextarea(el);
+        }
+    };
+
+    applyField('final_diagnosis', t.default_final_diagnosis);
+    applyField('clinical_findings', t.default_clinical_findings);
+    applyField('course_in_hospital', t.default_course_in_hospital);
+    applyField('discharge_advice', t.default_discharge_advice);
+
+    const condEl = document.getElementById('discharge_condition');
+    if (condEl && t.default_discharge_condition && (opts.overwrite || opts.fillEmptyOnly)) {
+        condEl.value = t.default_discharge_condition;
+    }
+
+    const fuEl = document.getElementById('follow_up_date');
+    if (fuEl && Number(t.default_follow_up_days) > 0 && (opts.overwrite || (opts.fillEmptyOnly && fuEl.value === ''))) {
+        const d = new Date();
+        d.setDate(d.getDate() + Number(t.default_follow_up_days));
+        const iso = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+        fuEl.value = iso;
+        syncPrintFollowUp(iso);
+    }
+
+    const tMeds = Array.isArray(t.default_medications) ? t.default_medications : [];
+    if (tMeds.length > 0 && (opts.overwrite || (opts.fillEmptyOnly && medicineList.length === 0))) {
+        medicineList = tMeds.map(m => ({
+            name: String(m.name || '').toUpperCase(),
+            dose: String(m.dose || '').toUpperCase(),
+            freq: String(m.freq || '').toUpperCase()
+        }));
+        renderMedicineTable();
+    }
+}
+
+function onTemplateDropdownChange(explicitApply = false) {
+    const sel = document.getElementById('discharge_template_id');
+    const tid = sel ? sel.value : '';
+    if (!tid) {
+        document.getElementById('form_template_id').value = '';
+        const titleEl = document.getElementById('printDocumentTitle');
+        if (titleEl) titleEl.textContent = 'CLINICAL DISCHARGE SUMMARY';
+        const footerEl = document.getElementById('printFooterNote');
+        if (footerEl) { footerEl.innerHTML = ''; footerEl.classList.add('d-none'); }
+        applySectionVisibility(null);
+        renderCustomFields([], {});
+        return;
+    }
+
+    fetch('?ajax=get_discharge_template&template_id=' + encodeURIComponent(tid))
+        .then(r => r.json())
+        .then(res => {
+            if (!res.ok || !res.template) {
+                Swal.fire('Error', res.message || 'Unable to load discharge template.', 'error');
+                return;
+            }
+            const t = res.template;
+            const hasExistingText = ['final_diagnosis','clinical_findings','course_in_hospital','discharge_advice']
+                .some(id => (document.getElementById(id)?.value.trim() || '') !== '') || medicineList.length > 0;
+
+            if (!hasExistingText) {
+                applyTemplatePayload(t, { overwrite: true });
+                if (explicitApply) {
+                    Swal.fire({ icon: 'success', title: 'Template Applied', timer: 1200, showConfirmButton: false });
+                }
+                return;
+            }
+
+            Swal.fire({
+                title: 'Apply Discharge Template?',
+                text: 'Do you want to overwrite existing notes and medications with template defaults, or apply layout & custom fields only?',
+                icon: 'question',
+                showCancelButton: true,
+                showDenyButton: true,
+                confirmButtonText: 'Overwrite with Defaults',
+                denyButtonText: 'Layout & Custom Fields Only',
+                cancelButtonText: 'Cancel'
+            }).then(choice => {
+                if (choice.isConfirmed) {
+                    applyTemplatePayload(t, { overwrite: true });
+                } else if (choice.isDenied) {
+                    applyTemplatePayload(t, { layoutOnly: true });
+                }
+            });
+        })
+        .catch(() => Swal.fire('Error', 'Unable to load discharge template.', 'error'));
+}
+
+function prepareDischargeSave() {
+    syncCustomFields();
+    const missing = Array.from(document.querySelectorAll('#customFieldsContainer .cf-value[data-required="1"]')).find(el => {
+        if (el.closest('.d-none')) return false;
+        return el.multiple ? el.selectedOptions.length === 0 : el.value.trim() === '';
+    });
+    if (missing) {
+        Swal.fire({ icon: 'warning', title: 'Required Field', text: (missing.dataset.fieldLabel || 'Field') + ' is required.' });
+        missing.focus();
+        return false;
+    }
+    return true;
+}
 </script>
 
 <?php require_once __DIR__ . '/layout_footer.php'; ?>
