@@ -30,6 +30,7 @@ $ipd_pages = [
     'ipd_nurse_station.php',
     'ipd_billing.php',
     'ipd_discharge_summary.php',
+    'discharge_template_master.php',
     'audit_logs.php'
 ];
 $is_ipd_active = in_array($current_page, $ipd_pages);
@@ -167,7 +168,7 @@ $master_keys = array_merge([
 ], $rx_keys, $fac_keys);
 
 $opd_keys = ['opd_appt', 'opd_reg', 'opd_queue', 'opd_doctor', 'opd_visit_list', 'opd_collection'];
-$ipd_keys = ['ipd_adm', 'ipd_doc', 'ipd_nurse', 'ipd_bill', 'ipd_discharge']; // NEW IPD KEYS
+$ipd_keys = ['ipd_adm', 'ipd_doc', 'ipd_nurse', 'ipd_bill', 'ipd_discharge', 'ipd_discharge_templates']; // NEW IPD KEYS
 $radiology_keys = ['radiology'];
 ?>
 <!DOCTYPE html>
@@ -1028,6 +1029,9 @@ $radiology_keys = ['radiology'];
                     
                     <?php if (has_access('ipd_discharge', $is_full_admin, $user_menus)): ?>
                     <li><a href="ipd_discharge_summary.php" class="<?= ($current_page == 'ipd_discharge_summary.php') ? 'active-child' : '' ?>"><i class="bi bi-file-earmark-medical"></i> Discharge Summary</a></li>
+                    <?php endif; ?>
+                    <?php if (has_any_access(['ipd_discharge_templates', 'ipd_discharge'], $is_full_admin, $user_menus)): ?>
+                    <li><a href="discharge_template_master.php" class="<?= ($current_page == 'discharge_template_master.php') ? 'active-child' : '' ?>"><i class="bi bi-layout-text-window-reverse"></i> Discharge Templates</a></li>
                     <?php endif; ?>
                     <?php if ($is_full_admin): ?>
                     <li><a href="audit_logs.php" class="<?= ($current_page == 'audit_logs.php') ? 'active-child' : '' ?>"><i class="bi bi-shield-check"></i> System Audit Trail</a></li>
