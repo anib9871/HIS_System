@@ -36,6 +36,18 @@ try {
 $standardSections = his_discharge_standard_sections();
 
 /* ==========================================================
+   AJAX: REFRESH MEDICINES MASTER
+   ========================================================== */
+if (isset($_GET['ajax']) && $_GET['ajax'] === 'get_medicines') {
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode([
+        'ok' => true,
+        'medicines' => his_fetch_active_medicines($tenant_pdo, $org_id, $center_id),
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+/* ==========================================================
    AJAX: FETCH SINGLE TEMPLATE FOR EDIT / DUPLICATE
    ========================================================== */
 if (isset($_GET['ajax']) && $_GET['ajax'] === 'get_template') {
@@ -295,11 +307,7 @@ try {
     $doctors = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
 } catch (Throwable $e) {}
 
-try {
-    $st = $tenant_pdo->prepare("SELECT medicine_name FROM master_medicines WHERE org_id = ? AND center_id = ? AND status = 1 ORDER BY medicine_name");
-    $st->execute([$org_id, $center_id]);
-    $medicines = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
-} catch (Throwable $e) {}
+$medicines = his_fetch_active_medicines($tenant_pdo, $org_id, $center_id);
 
 try {
     $st = $tenant_pdo->prepare("
@@ -526,9 +534,14 @@ require_once __DIR__ . '/layout_header.php';
                         <div class="dt-section-box mb-3">
                             <div class="d-flex justify-content-between align-items-center mb-2">
                                 <div class="dt-section-title mb-0"><i class="bi bi-capsule text-primary me-1"></i> Default Take-Home Medications / Supplements</div>
-                                <button type="button" class="btn btn-sm btn-outline-primary fw-bold" onclick="addMedRow()">
-                                    <i class="bi bi-plus-lg"></i> Add Medicine
-                                </button>
+                                <div class="d-flex gap-1">
+                                    <button type="button" class="btn btn-sm btn-outline-secondary fw-semibold" onclick="refreshTemplateMedicines(this)" title="Reload latest medicines from Medicine Master">
+                                        <i class="bi bi-arrow-clockwise"></i> Refresh Meds
+                                    </button>
+                                    <button type="button" class="btn btn-sm btn-outline-primary fw-bold" onclick="addMedRow()">
+                                        <i class="bi bi-plus-lg"></i> Add Medicine
+                                    </button>
+                                </div>
                             </div>
                             <datalist id="templateMedMasterList">
                                 <?php foreach ($medicines as $m): ?>
@@ -870,7 +883,7 @@ function addMedRow(med = {}) {
         <div class="row g-2 align-items-end">
             <div class="col-md-4">
                 <label class="form-label">Medication / Supplement *</label>
-                <input type="text" list="templateMedMasterList" class="form-control form-control-sm med-name text-uppercase" value="${escHtml(med.name || '')}" placeholder="Search or enter medicine">
+                <input type="text" list="templateMedMasterList" class="form-control form-control-sm med-name text-uppercase" value="${escHtml(med.name || '')}" placeholder="Search or enter medicine" oninput="autoFillTemplateMed(this)" onchange="autoFillTemplateMed(this)">
             </div>
             <div class="col-md-2">
                 <label class="form-label">Dose / Route</label>
@@ -893,6 +906,40 @@ function addMedRow(med = {}) {
     `;
     wrap.appendChild(row);
     updateEmptyHints();
+}
+
+let TEMPLATE_MEDS_MASTER = <?= json_encode($medicines, JSON_UNESCAPED_UNICODE) ?>;
+
+function autoFillTemplateMed(inputEl) {
+    const val = inputEl.value.trim().toUpperCase();
+    const row = inputEl.closest('.med-template-row');
+    if (!row || !val) return;
+    const match = TEMPLATE_MEDS_MASTER.find(m => String(m.medicine_name || '').trim().toUpperCase() === val);
+    if (!match) return;
+    const doseEl = row.querySelector('.med-dose');
+    const freqEl = row.querySelector('.med-freq');
+    const durEl  = row.querySelector('.med-duration');
+    if (doseEl && match.dose_display) doseEl.value = match.dose_display;
+    if (freqEl && (match.frequency_name || match.frequency_code)) freqEl.value = String(match.frequency_name || match.frequency_code).toUpperCase();
+    if (durEl && match.duration_name) durEl.value = String(match.duration_name).toUpperCase();
+}
+
+function refreshTemplateMedicines(btn) {
+    if (btn) btn.disabled = true;
+    fetch('?ajax=get_medicines')
+        .then(r => r.json())
+        .then(res => {
+            if (res.ok && Array.isArray(res.medicines)) {
+                TEMPLATE_MEDS_MASTER = res.medicines;
+                const dl = document.getElementById('templateMedMasterList');
+                if (dl) {
+                    dl.innerHTML = TEMPLATE_MEDS_MASTER.map(m => `<option value="${escHtml(m.medicine_name)}"></option>`).join('');
+                }
+                Swal.fire({ icon: 'success', title: 'Medicines Refreshed', text: TEMPLATE_MEDS_MASTER.length + ' medicines loaded.', timer: 1200, showConfirmButton: false });
+            }
+        })
+        .catch(() => {})
+        .finally(() => { if (btn) btn.disabled = false; });
 }
 
 function collectBuilderSchema() {
@@ -1212,6 +1259,33 @@ const SPECIALTY_PRESETS = {
     }
 };
 
+const PRESET_DEPT_KEYWORDS = {
+    NICU: ['NICU', 'NEONAT', 'PAED', 'PEDIAT'],
+    PICU: ['PICU', 'PAED', 'PEDIAT', 'CHILD'],
+    CARDIOLOGY: ['CARDIO', 'HEART'],
+    SURGERY: ['SURG', 'GENERAL SURG'],
+    OBG: ['OBG', 'GYN', 'OBSTET', 'MATERN'],
+    ORTHO: ['ORTHO'],
+    MEDICINE: ['MEDICINE', 'INTERNAL', 'ICU', 'GENERAL MED']
+};
+
+function autoLinkDepartmentForPreset(key) {
+    const deptSelect = document.getElementById('department_id');
+    if (!deptSelect) return;
+    const keywords = PRESET_DEPT_KEYWORDS[key] || [];
+    let matchedVal = '';
+    for (const opt of Array.from(deptSelect.options)) {
+        if (!opt.value) continue;
+        const txt = opt.textContent.trim().toUpperCase();
+        if (keywords.some(kw => txt.includes(kw))) {
+            matchedVal = opt.value;
+            break;
+        }
+    }
+    deptSelect.value = matchedVal;
+    filterDoctorsByDepartment();
+}
+
 function applySelectedPreset() {
     const key = document.getElementById('presetSelector')?.value || '';
     if (!key || !SPECIALTY_PRESETS[key]) {
@@ -1219,7 +1293,8 @@ function applySelectedPreset() {
         return;
     }
     applyPresetObject(SPECIALTY_PRESETS[key]);
-    Swal.fire({ icon: 'success', title: key + ' Preset Loaded', text: 'Customize any headings, tables, or fields below, then click Save Template.', timer: 2000, showConfirmButton: false });
+    autoLinkDepartmentForPreset(key);
+    Swal.fire({ icon: 'success', title: key + ' Preset Loaded', text: 'Department linked automatically where matched. Review and click Save Template.', timer: 2000, showConfirmButton: false });
 }
 
 function loadTemplateForEdit(templateId, asDuplicate = false) {
