@@ -29,6 +29,7 @@ $ipd_pages = [
     'ipd_doctor_desk.php',
     'ipd_nurse_station.php',
     'ipd_billing.php',
+    'billing_template_master.php',
     'ipd_discharge_summary.php',
     'discharge_template_master.php',
     'audit_logs.php'
@@ -168,7 +169,7 @@ $master_keys = array_merge([
 ], $rx_keys, $fac_keys);
 
 $opd_keys = ['opd_appt', 'opd_reg', 'opd_queue', 'opd_doctor', 'opd_visit_list', 'opd_collection'];
-$ipd_keys = ['ipd_adm', 'ipd_doc', 'ipd_nurse', 'ipd_bill', 'ipd_discharge', 'ipd_discharge_templates']; // NEW IPD KEYS
+$ipd_keys = ['ipd_adm', 'ipd_doc', 'ipd_nurse', 'ipd_bill', 'ipd_bill_templates', 'ipd_discharge', 'ipd_discharge_templates']; // NEW IPD KEYS
 $radiology_keys = ['radiology'];
 ?>
 <!DOCTYPE html>
@@ -1025,6 +1026,9 @@ $radiology_keys = ['radiology'];
 
                     <?php if (has_access('ipd_bill', $is_full_admin, $user_menus)): ?>
                     <li><a href="ipd_billing.php" class="<?= ($current_page == 'ipd_billing.php') ? 'active-child' : '' ?>"><i class="bi bi-receipt"></i> IPD Billing</a></li>
+                    <?php endif; ?>
+                    <?php if (has_any_access(['ipd_bill_templates', 'ipd_bill'], $is_full_admin, $user_menus)): ?>
+                    <li><a href="billing_template_master.php" class="<?= ($current_page == 'billing_template_master.php') ? 'active-child' : '' ?>"><i class="bi bi-receipt-cutoff"></i> Billing Templates</a></li>
                     <?php endif; ?>
                     
                     <?php if (has_access('ipd_discharge', $is_full_admin, $user_menus)): ?>
