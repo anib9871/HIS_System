@@ -20,6 +20,18 @@ $auto_print = isset($_GET['print']) && $_GET['print'] == '1';
 $err = ''; $success = '';
 
 /* ==========================================================
+   AJAX: REFRESH ACTIVE MEDICINES MASTER
+   ========================================================== */
+if (isset($_GET['ajax']) && $_GET['ajax'] === 'get_medicines') {
+    header('Content-Type: application/json; charset=utf-8');
+    echo json_encode([
+        'ok' => true,
+        'medicines' => his_fetch_active_medicines($tenant_pdo, $org_id, $center_id),
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+/* ==========================================================
    AJAX: FETCH DISCHARGE TEMPLATE DEFINITION
    ========================================================== */
 if (isset($_GET['ajax']) && $_GET['ajax'] === 'get_discharge_template') {
@@ -103,12 +115,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_summary'])) {
 $patients_list = [];
 try {
     $q = $tenant_pdo->prepare("
-        SELECT a.*, p.uhid, p.fullname, p.gender, p.age, bd.bed_no, r.room_no, d.full_name AS doctor_name, ds.id AS summary_id 
+        SELECT a.*, p.uhid, p.fullname, p.gender, p.age, bd.bed_no, r.room_no, d.full_name AS doctor_name, dept.dept_name, ds.id AS summary_id 
         FROM ipd_admissions a
         JOIN patient_master p ON p.patient_id = a.patient_id
         JOIN master_beds bd ON a.bed_id = bd.id
         JOIN master_rooms r ON bd.room_id = r.id
         LEFT JOIN master_doctors d ON d.id = a.doctor_id
+        LEFT JOIN master_departments dept ON dept.id = a.department_id
         LEFT JOIN ipd_discharge_summary ds ON ds.ipd_id = a.ipd_id
         WHERE a.org_id = ? AND a.center_id = ? 
         ORDER BY a.ipd_id DESC
@@ -119,9 +132,9 @@ try {
 } catch (Exception $e) {}
 
 /* ==========================================================
-   FETCH ACTIVE MEDICINES FOR DATALIST
+   FETCH ACTIVE MEDICINES WITH DOSE / FREQ / DURATION
    ========================================================== */
-$active_medicines = $tenant_pdo->query("SELECT medicine_name FROM master_medicines WHERE org_id = $org_id AND status = 1")->fetchAll(PDO::FETCH_ASSOC);
+$active_medicines = his_fetch_active_medicines($tenant_pdo, $org_id, $center_id);
 
 /* ==========================================================
    FETCH SINGLE SELECTED PATIENT DETAILS (IF ANY)
@@ -138,27 +151,51 @@ $active_template_data = null;
 $saved_custom_fields = [];
 $has_saved_summary = false;
 
-try {
-    $tplStmt = $tenant_pdo->prepare("
-        SELECT dtm.template_id, dtm.template_name, dtm.department_id, dtm.doctor_id, d.dept_name, doc.full_name AS doctor_name
-        FROM discharge_template_master dtm
-        LEFT JOIN master_departments d ON d.id = dtm.department_id
-        LEFT JOIN master_doctors doc ON doc.id = dtm.doctor_id
-        WHERE dtm.org_id = ?
-          AND (dtm.center_id = ? OR dtm.center_id = 0 OR dtm.center_id IS NULL)
-          AND dtm.status = 1
-        ORDER BY dtm.template_name ASC
-    ");
-    $tplStmt->execute([$org_id, $center_id]);
-    $discharge_templates = $tplStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
-} catch (Throwable $e) {}
-
 if ($selected_ipd_id > 0) {
     foreach ($patients_list as $pt) {
         if ((int)$pt['ipd_id'] === $selected_ipd_id) { $selected = $pt; break; }
     }
 
     if ($selected) {
+        $ptDeptId = (int)($selected['department_id'] ?? 0);
+        $ptDocId  = (int)($selected['doctor_id'] ?? 0);
+
+        // Strict department/doctor template filtering so e.g. Cardiology patients do not see Pediatric templates
+        try {
+            if ($ptDeptId > 0) {
+                $tplStmt = $tenant_pdo->prepare("
+                    SELECT dtm.template_id, dtm.template_name, dtm.department_id, dtm.doctor_id, d.dept_name, doc.full_name AS doctor_name
+                    FROM discharge_template_master dtm
+                    LEFT JOIN master_departments d ON d.id = dtm.department_id
+                    LEFT JOIN master_doctors doc ON doc.id = dtm.doctor_id
+                    WHERE dtm.org_id = ?
+                      AND (dtm.center_id = ? OR dtm.center_id = 0 OR dtm.center_id IS NULL)
+                      AND dtm.status = 1
+                      AND (dtm.department_id = ? OR (? > 0 AND dtm.doctor_id = ?))
+                    ORDER BY dtm.template_name ASC
+                ");
+                $tplStmt->execute([$org_id, $center_id, $ptDeptId, $ptDocId, $ptDocId]);
+                $discharge_templates = $tplStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            }
+            if (empty($discharge_templates)) {
+                $tplStmt = $tenant_pdo->prepare("
+                    SELECT dtm.template_id, dtm.template_name, dtm.department_id, dtm.doctor_id, d.dept_name, doc.full_name AS doctor_name
+                    FROM discharge_template_master dtm
+                    LEFT JOIN master_departments d ON d.id = dtm.department_id
+                    LEFT JOIN master_doctors doc ON doc.id = dtm.doctor_id
+                    WHERE dtm.org_id = ?
+                      AND (dtm.center_id = ? OR dtm.center_id = 0 OR dtm.center_id IS NULL)
+                      AND dtm.status = 1
+                      AND (
+                            ((dtm.department_id IS NULL OR dtm.department_id = 0) AND (dtm.doctor_id IS NULL OR dtm.doctor_id = 0))
+                         OR (? > 0 AND dtm.doctor_id = ?)
+                      )
+                    ORDER BY dtm.template_name ASC
+                ");
+                $tplStmt->execute([$org_id, $center_id, $ptDocId, $ptDocId]);
+                $discharge_templates = $tplStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            }
+        } catch (Throwable $e) {}
         // Fetch Summary Data
         $sStmt = $tenant_pdo->prepare("SELECT * FROM ipd_discharge_summary WHERE ipd_id = ? AND org_id = ? LIMIT 1");
         $sStmt->execute([$selected_ipd_id, $org_id]);
@@ -306,11 +343,14 @@ input[type="date"], textarea { text-transform: none; }
     .dd-patient-banner .text-muted, .dd-patient-banner .text-dark { color: #475569 !important; }
     .dd-patient-banner .print-only { display: block !important; margin-top: 5px !important; }
     .row.g-4 { --bs-gutter-x: 12px !important; --bs-gutter-y: 10px !important; margin-top: 0 !important; }
-    .row.g-4 > [class*="col-"] { width: 50% !important; flex: 0 0 50% !important; }
-    .row.g-4 > .col-md-12 { width: 100% !important; flex: 0 0 100% !important; }
+    .row.g-4 > [class*="col-"], .row.g-3 > .col-md-6 { width: 50% !important; flex: 0 0 50% !important; }
+    .row.g-4 > .col-md-12, .row.g-3 > .col-md-12, .row.g-3 > .col-12 { width: 100% !important; flex: 0 0 100% !important; }
+    .row.g-3 > .col-md-4 { width: 33.333% !important; flex: 0 0 33.333% !important; }
     .form-label { display: block !important; color: #173b67 !important; font-size: 8pt !important; font-weight: 800 !important; letter-spacing: .45px !important; border: 0 !important; margin: 0 0 4px !important; padding: 0 0 3px !important; border-bottom: 1px solid #dbe3ec !important; }
-    .form-control, .form-select, textarea.auto-resize { display: block !important; width: 100% !important; min-height: 30px !important; height: auto !important; border: 1px solid #d9e1ea !important; border-radius: 3px !important; background: #fff !important; color: #1e293b !important; padding: 6px 8px !important; font-size: 9pt !important; font-weight: 500 !important; line-height: 1.4 !important; white-space: pre-wrap !important; overflow: visible !important; box-shadow: none !important; }
-    textarea.auto-resize { resize: none !important; }
+    .print-mirror { display: block !important; width: 100% !important; min-height: 24px !important; height: auto !important; border: 1px solid #d9e1ea !important; border-radius: 3px !important; background: #fff !important; color: #1e293b !important; padding: 5px 7px !important; font-size: 9pt !important; font-weight: 500 !important; line-height: 1.4 !important; white-space: pre-wrap !important; word-break: break-word !important; overflow: visible !important; }
+    .ds-alert-box .print-mirror { border: 0 !important; background: transparent !important; padding: 2px 0 0 !important; min-height: 0 !important; color: inherit !important; }
+    .ds-custom-table td .print-mirror { border: 0 !important; background: transparent !important; padding: 0 !important; min-height: 0 !important; font-size: 8.5pt !important; }
+    textarea, select, input.cf-value, input.cf-table-cell { overflow: visible !important; }
     .print-only { display: block !important; }
     .print-hide, .sidebar, .topbar, header, nav, footer, .btn, .card-header, .add-med-section, .print-hide, .table .print-hide { display: none !important; }
     .mt-4 { margin-top: 12px !important; }
@@ -478,10 +518,13 @@ input[type="date"], textarea { text-transform: none; }
                         </div>
                         <div class="text-end d-flex flex-column align-items-end">
                             <div class="fw-bold text-danger fs-6">BED: <?= htmlspecialchars($selected['room_no'] . ' - ' .$selected['bed_no']) ?></div>
-                            <div class="small text-dark fw-bold mb-1" style="font-size:10px;">DR. <?= htmlspecialchars(strtoupper($selected['doctor_name'])) ?></div>
+                            <div class="small text-dark fw-bold mb-1" style="font-size:10px;">
+                                DR. <?= htmlspecialchars(strtoupper($selected['doctor_name'])) ?>
+                                <?= !empty($selected['dept_name']) ? (' | ' . htmlspecialchars(strtoupper($selected['dept_name']))) : '' ?>
+                            </div>
                             
                             <?php if($summary_data): ?>
-                                <button class="btn btn-dark btn-sm fw-bold mt-1 print-hide" style="font-size:10px; padding:4px 10px;" onclick="window.print()"><i class="bi bi-printer me-1"></i> PRINT SUMMARY</button>
+                                <button type="button" class="btn btn-dark btn-sm fw-bold mt-1 print-hide" style="font-size:10px; padding:4px 10px;" onclick="triggerPrintSummary()"><i class="bi bi-printer me-1"></i> PRINT SUMMARY</button>
                             <?php endif; ?>
                         </div>
                     </div>
@@ -498,25 +541,29 @@ input[type="date"], textarea { text-transform: none; }
                         <div class="row g-4" id="standardSectionsGrid">
                             <div class="col-md-6" id="secWrap_final_diagnosis">
                                 <label class="form-label">FINAL DIAGNOSIS *</label>
-                                <textarea name="final_diagnosis" id="final_diagnosis" class="form-control text-uppercase auto-resize" rows="2" required placeholder="E.G. ACUTE APPENDICITIS"><?= htmlspecialchars($summary_data['final_diagnosis'] ?? '') ?></textarea>
+                                <textarea name="final_diagnosis" id="final_diagnosis" class="form-control text-uppercase auto-resize print-hide mirror-src" rows="2" required placeholder="E.G. ACUTE APPENDICITIS"><?= htmlspecialchars($summary_data['final_diagnosis'] ?? '') ?></textarea>
+                                <div class="print-only print-mirror" data-mirror-for="final_diagnosis"></div>
                             </div>
                             <div class="col-md-6" id="secWrap_clinical_findings">
                                 <label class="form-label">CLINICAL FINDINGS (ON ADMISSION)</label>
-                                <textarea name="clinical_findings" id="clinical_findings" class="form-control text-uppercase auto-resize" rows="2" placeholder="PRESENTING COMPLAINTS AND INITIAL VITALS..."><?= htmlspecialchars($summary_data['clinical_findings'] ?? '') ?></textarea>
+                                <textarea name="clinical_findings" id="clinical_findings" class="form-control text-uppercase auto-resize print-hide mirror-src" rows="2" placeholder="PRESENTING COMPLAINTS AND INITIAL VITALS..."><?= htmlspecialchars($summary_data['clinical_findings'] ?? '') ?></textarea>
+                                <div class="print-only print-mirror" data-mirror-for="clinical_findings"></div>
                             </div>
                             
                             <div class="col-md-12" id="secWrap_course_in_hospital">
                                 <label class="form-label">COURSE IN HOSPITAL *</label>
-                                <textarea name="course_in_hospital" id="course_in_hospital" class="form-control text-uppercase auto-resize" rows="3" required placeholder="DETAIL THE TREATMENT GIVEN, SURGERIES PERFORMED, AND PATIENT'S RESPONSE..."><?= htmlspecialchars($summary_data['course_in_hospital'] ?? '') ?></textarea>
+                                <textarea name="course_in_hospital" id="course_in_hospital" class="form-control text-uppercase auto-resize print-hide mirror-src" rows="3" required placeholder="DETAIL THE TREATMENT GIVEN, SURGERIES PERFORMED, AND PATIENT'S RESPONSE..."><?= htmlspecialchars($summary_data['course_in_hospital'] ?? '') ?></textarea>
+                                <div class="print-only print-mirror" data-mirror-for="course_in_hospital"></div>
                             </div>
 
                             <div class="col-md-6" id="secWrap_discharge_advice">
                                 <label class="form-label">DISCHARGE ADVICE / DIET</label>
-                                <textarea name="discharge_advice" id="discharge_advice" class="form-control text-uppercase auto-resize" rows="2" placeholder="E.G. SOFT DIET, AVOID HEAVY LIFTING..."><?= htmlspecialchars($summary_data['discharge_advice'] ?? '') ?></textarea>
+                                <textarea name="discharge_advice" id="discharge_advice" class="form-control text-uppercase auto-resize print-hide mirror-src" rows="2" placeholder="E.G. SOFT DIET, AVOID HEAVY LIFTING..."><?= htmlspecialchars($summary_data['discharge_advice'] ?? '') ?></textarea>
+                                <div class="print-only print-mirror" data-mirror-for="discharge_advice"></div>
                             </div>
                             <div class="col-md-3" id="secWrap_discharge_condition">
                                 <label class="form-label">DISCHARGE CONDITION *</label>
-                                <select name="discharge_condition" id="discharge_condition" class="form-select text-uppercase fw-bold" required>
+                                <select name="discharge_condition" id="discharge_condition" class="form-select text-uppercase fw-bold print-hide mirror-src" required>
                                     <?php $cond = $summary_data['discharge_condition'] ?? 'Stable/Cured'; ?>
                                     <option value="Stable/Cured" <?= $cond=='Stable/Cured'?'selected':'' ?>>STABLE / CURED</option>
                                     <option value="LAMA" <?= $cond=='LAMA'?'selected':'' ?>>LAMA (LEFT AGAINST MEDICAL ADVICE)</option>
@@ -524,6 +571,7 @@ input[type="date"], textarea { text-transform: none; }
                                     <option value="Absconded" <?= $cond=='Absconded'?'selected':'' ?>>ABSCONDED</option>
                                     <option value="Death" <?= $cond=='Death'?'selected':'' ?>>DEATH</option>
                                 </select>
+                                <div class="print-only print-mirror fw-bold" data-mirror-for="discharge_condition"></div>
                             </div>
                             <div class="col-md-3" id="secWrap_follow_up_date">
                                 <label class="form-label">FOLLOW UP DATE</label>
@@ -549,10 +597,15 @@ input[type="date"], textarea { text-transform: none; }
                         </datalist>
 
                         <div class="mt-4 border rounded p-3 bg-light print-med-container" id="secWrap_medications">
-                            <h6 class="fw-bold text-dark small mb-2"><i class="bi bi-capsule text-primary me-2"></i>DISCHARGE MEDICATIONS (TO TAKE AT HOME)</h6>
+                            <div class="d-flex justify-content-between align-items-center mb-2">
+                                <h6 class="fw-bold text-dark small mb-0"><i class="bi bi-capsule text-primary me-2"></i>DISCHARGE MEDICATIONS (TO TAKE AT HOME)</h6>
+                                <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2 print-hide" style="font-size:10px;" onclick="refreshDischargeMedicines(this)" title="Reload latest medicines from Medicine Master">
+                                    <i class="bi bi-arrow-clockwise"></i> REFRESH MEDS
+                                </button>
+                            </div>
                             <div class="row g-2 mb-2 add-med-section print-hide">
                                 <div class="col-md-4">
-                                    <input type="text" id="med_name" list="medicineMasterList" autocomplete="off" class="form-control compact-input text-uppercase" placeholder="SEARCH MEDICINE FROM MASTER">
+                                    <input type="text" id="med_name" list="medicineMasterList" autocomplete="off" class="form-control compact-input text-uppercase" placeholder="SEARCH MEDICINE FROM MASTER" oninput="autoFillDischargeMed()" onchange="autoFillDischargeMed()">
                                 </div>
                                 <div class="col-md-2">
                                     <input type="text" id="med_dose" class="form-control compact-input text-uppercase" placeholder="DOSE / ROUTE">
@@ -631,11 +684,87 @@ input[type="date"], textarea { text-transform: none; }
 <?php endif; ?>
 
 <?php if ($auto_print): ?>
-    window.onload = function() { window.print(); };
+    window.onload = function() { syncAllPrintMirrors(); window.print(); };
 <?php endif; ?>
 
-// Medication Logic
+// Medication Logic + Master Auto-Fill
+let ACTIVE_MEDICINES_MASTER = <?= json_encode($active_medicines, JSON_UNESCAPED_UNICODE) ?>;
 let medicineList = <?= json_encode($rx_items) ?>;
+
+function autoFillDischargeMed() {
+    const val = (document.getElementById('med_name')?.value || '').trim().toUpperCase();
+    if (!val) return;
+    const match = ACTIVE_MEDICINES_MASTER.find(m => String(m.medicine_name || '').trim().toUpperCase() === val);
+    if (!match) return;
+    const doseEl = document.getElementById('med_dose');
+    const freqEl = document.getElementById('med_freq');
+    const durEl  = document.getElementById('med_duration');
+    if (doseEl && match.dose_display) doseEl.value = match.dose_display;
+    if (freqEl && (match.frequency_name || match.frequency_code)) {
+        freqEl.value = String(match.frequency_name || match.frequency_code).toUpperCase();
+    }
+    if (durEl && match.duration_name) {
+        durEl.value = String(match.duration_name).toUpperCase();
+    }
+}
+
+function refreshDischargeMedicines(btn) {
+    if (btn) btn.disabled = true;
+    fetch('?ajax=get_medicines')
+        .then(r => r.json())
+        .then(res => {
+            if (res.ok && Array.isArray(res.medicines)) {
+                ACTIVE_MEDICINES_MASTER = res.medicines;
+                const dl = document.getElementById('medicineMasterList');
+                if (dl) {
+                    dl.innerHTML = ACTIVE_MEDICINES_MASTER.map(m => `<option value="${escHtml(m.medicine_name)}"></option>`).join('');
+                }
+                Swal.fire({ icon: 'success', title: 'Medicines Refreshed', text: ACTIVE_MEDICINES_MASTER.length + ' active medicines loaded.', timer: 1200, showConfirmButton: false });
+            }
+        })
+        .catch(() => {})
+        .finally(() => { if (btn) btn.disabled = false; });
+}
+
+function syncAllPrintMirrors() {
+    // 1. Sync standard form textareas & select boxes
+    document.querySelectorAll('.mirror-src').forEach(src => {
+        const mirror = document.querySelector(`[data-mirror-for="${src.id}"]`);
+        if (!mirror) return;
+        let text = '';
+        if (src.tagName === 'SELECT') {
+            text = src.selectedOptions[0]?.textContent?.trim() || src.value || '';
+        } else {
+            text = src.value || '';
+        }
+        mirror.textContent = text;
+    });
+
+    // 2. Sync custom fields & custom tables
+    document.querySelectorAll('#customFieldsContainer .cf-value').forEach(el => {
+        const mirror = el.parentElement?.querySelector('.cf-print-mirror');
+        if (!mirror) return;
+        if (el.multiple) {
+            mirror.textContent = Array.from(el.selectedOptions).map(o => o.value).filter(Boolean).join(', ');
+        } else if (el.tagName === 'SELECT') {
+            mirror.textContent = el.value ? (el.selectedOptions[0]?.textContent?.trim() || el.value) : '';
+        } else {
+            mirror.textContent = el.value || '';
+        }
+    });
+
+    document.querySelectorAll('#customFieldsContainer .cf-table-cell').forEach(inp => {
+        const mirror = inp.parentElement?.querySelector('.cf-cell-mirror');
+        if (mirror) mirror.textContent = inp.value || '';
+    });
+}
+
+function triggerPrintSummary() {
+    syncAllPrintMirrors();
+    window.print();
+}
+
+window.addEventListener('beforeprint', syncAllPrintMirrors);
 
 function addMedicine() {
     let name = document.getElementById('med_name').value.trim().toUpperCase();
@@ -700,7 +829,12 @@ document.addEventListener('DOMContentLoaded', function() {
         textarea.addEventListener('input', function() { autoResizeTextarea(this); });
     });
 
-    // Keep print follow-up display synced when date changes
+    // Sync mirrors when user edits standard fields
+    document.querySelectorAll('.mirror-src').forEach(src => {
+        src.addEventListener('input', syncAllPrintMirrors);
+        src.addEventListener('change', syncAllPrintMirrors);
+    });
+    syncAllPrintMirrors();
     document.getElementById('follow_up_date')?.addEventListener('change', function() {
         syncPrintFollowUp(this.value);
     });
@@ -765,12 +899,13 @@ function addTableBlockRow(btn, colCount) {
     if (!tbody) return;
     const tr = document.createElement('tr');
     for (let c = 0; c < colCount; c++) {
-        tr.innerHTML += `<td><input type="text" class="cf-table-cell" value=""></td>`;
+        tr.innerHTML += `<td><input type="text" class="cf-table-cell print-hide" value=""><div class="print-only cf-cell-mirror"></div></td>`;
     }
     tr.innerHTML += `<td class="text-center print-hide" style="width:36px;"><button type="button" class="btn btn-sm btn-link text-danger p-0" onclick="this.closest('tr').remove(); syncCustomFields();"><i class="bi bi-x-lg"></i></button></td>`;
     tbody.appendChild(tr);
-    tr.querySelectorAll('.cf-table-cell').forEach(inp => inp.addEventListener('input', syncCustomFields));
+    tr.querySelectorAll('.cf-table-cell').forEach(inp => inp.addEventListener('input', () => { syncCustomFields(); syncAllPrintMirrors(); }));
     syncCustomFields();
+    syncAllPrintMirrors();
 }
 
 function renderCustomFields(schema, values = {}) {
@@ -820,7 +955,7 @@ function renderCustomFields(schema, values = {}) {
             tCol.setAttribute('data-field-id', id);
 
             let rowsHtml = savedRows.map(rowArr => {
-                const cells = cols.map((_, ci) => `<td><input type="text" class="cf-table-cell ${ci === 0 ? 'fw-semibold' : ''}" value="${escHtml(rowArr[ci] ?? '')}"></td>`).join('');
+                const cells = cols.map((_, ci) => `<td><input type="text" class="cf-table-cell print-hide ${ci === 0 ? 'fw-semibold' : ''}" value="${escHtml(rowArr[ci] ?? '')}"><div class="print-only cf-cell-mirror ${ci === 0 ? 'fw-semibold' : ''}">${escHtml(rowArr[ci] ?? '')}</div></td>`).join('');
                 const delBtn = allowAdd ? `<td class="text-center print-hide" style="width:36px;"><button type="button" class="btn btn-sm btn-link text-danger p-0" onclick="this.closest('tr').remove(); syncCustomFields();"><i class="bi bi-x-lg"></i></button></td>` : '';
                 return `<tr>${cells}${delBtn}</tr>`;
             }).join('');
@@ -849,7 +984,8 @@ function renderCustomFields(schema, values = {}) {
             aCol.innerHTML = `
                 <div class="ds-alert-box ds-alert-${tone}">
                     <div class="fw-bold small mb-1">${escHtml(label)}</div>
-                    <textarea class="form-control form-control-sm auto-resize cf-value border-0 bg-transparent p-0" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="0" rows="2">${escHtml(alertText)}</textarea>
+                    <textarea class="form-control form-control-sm auto-resize cf-value print-hide border-0 bg-transparent p-0" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="0" rows="2">${escHtml(alertText)}</textarea>
+                    <div class="print-only print-mirror cf-print-mirror">${escHtml(alertText)}</div>
                 </div>
             `;
             grid.appendChild(aCol);
@@ -867,19 +1003,22 @@ function renderCustomFields(schema, values = {}) {
         col.className = colClass;
         let control = '';
         if (type === 'textarea') {
-            control = `<textarea class="form-control auto-resize cf-value" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}" placeholder="${escHtml(placeholder)}" rows="2">${escHtml(Array.isArray(value) ? value.join(', ') : value)}</textarea>`;
+            const txt = Array.isArray(value) ? value.join(', ') : value;
+            control = `<textarea class="form-control auto-resize cf-value print-hide" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}" placeholder="${escHtml(placeholder)}" rows="2">${escHtml(txt)}</textarea><div class="print-only print-mirror cf-print-mirror">${escHtml(txt)}</div>`;
         } else if (type === 'date') {
-            control = `<input type="date" class="form-control cf-value" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}" value="${escHtml(Array.isArray(value) ? '' : value)}">`;
+            const dv = Array.isArray(value) ? '' : value;
+            control = `<input type="date" class="form-control cf-value print-hide" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}" value="${escHtml(dv)}"><div class="print-only print-mirror cf-print-mirror">${escHtml(dv)}</div>`;
         } else if (type === 'select') {
-            control = `<select class="form-select cf-value" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}"><option value="">-- SELECT --</option>${options.map(o => `<option value="${escHtml(o)}" ${String(value) === String(o) ? 'selected' : ''}>${escHtml(o)}</option>`).join('')}</select>`;
+            control = `<select class="form-select cf-value print-hide" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}"><option value="">-- SELECT --</option>${options.map(o => `<option value="${escHtml(o)}" ${String(value) === String(o) ? 'selected' : ''}>${escHtml(o)}</option>`).join('')}</select><div class="print-only print-mirror cf-print-mirror">${escHtml(String(value || ''))}</div>`;
         } else if (type === 'multiselect') {
             const vals = Array.isArray(value) ? value.map(String) : String(value || '').split(/[\r\n,]+/).map(v => v.trim()).filter(Boolean);
             control = `
                 <select class="form-select cf-value print-hide" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}" multiple size="3">${options.map(o => `<option value="${escHtml(o)}" ${vals.includes(String(o)) ? 'selected' : ''}>${escHtml(o)}</option>`).join('')}</select>
-                <div class="print-only form-control cf-multiselect-print">${escHtml(vals.join(', '))}</div>
+                <div class="print-only print-mirror cf-print-mirror">${escHtml(vals.join(', '))}</div>
             `;
         } else {
-            control = `<input type="text" class="form-control cf-value" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}" placeholder="${escHtml(placeholder)}" value="${escHtml(Array.isArray(value) ? value.join(', ') : value)}">`;
+            const tv = Array.isArray(value) ? value.join(', ') : value;
+            control = `<input type="text" class="form-control cf-value print-hide" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}" placeholder="${escHtml(placeholder)}" value="${escHtml(tv)}"><div class="print-only print-mirror cf-print-mirror">${escHtml(tv)}</div>`;
         }
 
         col.innerHTML = `<label class="form-label">${escHtml(label)}${field.required ? ' *' : ''}</label>${control}`;
@@ -889,22 +1028,20 @@ function renderCustomFields(schema, values = {}) {
     container.querySelectorAll('.cf-value').forEach(el => {
         if (el.classList.contains('auto-resize')) {
             autoResizeTextarea(el);
-            el.addEventListener('input', () => { autoResizeTextarea(el); syncCustomFields(); });
+            el.addEventListener('input', () => { autoResizeTextarea(el); syncCustomFields(); syncAllPrintMirrors(); });
         } else {
-            el.addEventListener('input', syncCustomFields);
+            el.addEventListener('input', () => { syncCustomFields(); syncAllPrintMirrors(); });
             el.addEventListener('change', () => {
-                if (el.multiple) {
-                    const prt = el.parentElement?.querySelector('.cf-multiselect-print');
-                    if (prt) prt.textContent = Array.from(el.selectedOptions).map(o => o.value).filter(Boolean).join(', ');
-                }
                 syncCustomFields();
+                syncAllPrintMirrors();
             });
         }
     });
     container.querySelectorAll('.cf-table-cell').forEach(inp => {
-        inp.addEventListener('input', syncCustomFields);
+        inp.addEventListener('input', () => { syncCustomFields(); syncAllPrintMirrors(); });
     });
     syncCustomFields();
+    syncAllPrintMirrors();
 }
 
 function collectCustomFieldValues() {
@@ -1030,6 +1167,7 @@ function applyTemplatePayload(t, opts = {}) {
         }));
         renderMedicineTable();
     }
+    syncAllPrintMirrors();
 }
 
 function onTemplateDropdownChange(explicitApply = false) {
