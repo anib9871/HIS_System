@@ -50,6 +50,8 @@ if (!function_exists('his_ensure_discharge_template_schema')) {
                 department_id INT NULL DEFAULT NULL,
                 doctor_id INT NULL DEFAULT NULL,
                 document_title VARCHAR(200) NOT NULL DEFAULT 'CLINICAL DISCHARGE SUMMARY',
+                header_subtitle VARCHAR(255) NULL DEFAULT NULL,
+                layout_style VARCHAR(40) NOT NULL DEFAULT 'clinical_grid',
                 default_final_diagnosis TEXT NULL,
                 default_clinical_findings TEXT NULL,
                 default_course_in_hospital TEXT NULL,
@@ -59,6 +61,7 @@ if (!function_exists('his_ensure_discharge_template_schema')) {
                 visible_sections_json TEXT NULL,
                 custom_fields_schema LONGTEXT NULL,
                 default_medications_json LONGTEXT NULL,
+                signature_labels_json TEXT NULL,
                 footer_note TEXT NULL,
                 status TINYINT(1) NOT NULL DEFAULT 1,
                 created_by INT NULL DEFAULT NULL,
@@ -82,6 +85,23 @@ if (!function_exists('his_ensure_discharge_template_schema')) {
         }
         if (!in_array('custom_fields_json', $cols, true)) {
             $pdo->exec("ALTER TABLE ipd_discharge_summary ADD COLUMN custom_fields_json LONGTEXT NULL AFTER discharge_medications_json");
+        }
+
+        $tplCols = $pdo->query("
+            SELECT COLUMN_NAME
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE()
+              AND TABLE_NAME = 'discharge_template_master'
+        ")->fetchAll(PDO::FETCH_COLUMN) ?: [];
+
+        if (!in_array('header_subtitle', $tplCols, true)) {
+            $pdo->exec("ALTER TABLE discharge_template_master ADD COLUMN header_subtitle VARCHAR(255) NULL DEFAULT NULL AFTER document_title");
+        }
+        if (!in_array('layout_style', $tplCols, true)) {
+            $pdo->exec("ALTER TABLE discharge_template_master ADD COLUMN layout_style VARCHAR(40) NOT NULL DEFAULT 'clinical_grid' AFTER header_subtitle");
+        }
+        if (!in_array('signature_labels_json', $tplCols, true)) {
+            $pdo->exec("ALTER TABLE discharge_template_master ADD COLUMN signature_labels_json TEXT NULL AFTER default_medications_json");
         }
     }
 }
@@ -109,12 +129,19 @@ if (!function_exists('his_decode_discharge_template')) {
             $meds = [];
         }
 
+        $sigLabels = json_decode((string)($row['signature_labels_json'] ?? '[]'), true);
+        if (!is_array($sigLabels) || empty($sigLabels)) {
+            $sigLabels = ["DOCTOR'S SIGNATURE", "PATIENT / RELATIVE SIGNATURE"];
+        }
+
         return [
             'template_id'                => (int)($row['template_id'] ?? 0),
             'template_name'              => (string)($row['template_name'] ?? ''),
             'department_id'              => !empty($row['department_id']) ? (int)$row['department_id'] : null,
             'doctor_id'                  => !empty($row['doctor_id']) ? (int)$row['doctor_id'] : null,
             'document_title'             => trim((string)($row['document_title'] ?? '')) ?: 'CLINICAL DISCHARGE SUMMARY',
+            'header_subtitle'            => trim((string)($row['header_subtitle'] ?? '')),
+            'layout_style'               => trim((string)($row['layout_style'] ?? '')) ?: 'clinical_grid',
             'default_final_diagnosis'    => (string)($row['default_final_diagnosis'] ?? ''),
             'default_clinical_findings'  => (string)($row['default_clinical_findings'] ?? ''),
             'default_course_in_hospital' => (string)($row['default_course_in_hospital'] ?? ''),
@@ -124,6 +151,7 @@ if (!function_exists('his_decode_discharge_template')) {
             'visible_sections'           => $mergedVis,
             'custom_fields_schema'       => $customFields,
             'default_medications'        => $meds,
+            'signature_labels'           => array_values($sigLabels),
             'footer_note'                => (string)($row['footer_note'] ?? ''),
             'status'                     => (int)($row['status'] ?? 1),
         ];
