@@ -7,6 +7,7 @@ require_once __DIR__ . '/../config/audit_helper.php';
 require_once __DIR__ . '/../config/discharge_template_helper.php';
 
 if (session_status() === PHP_SESSION_NONE) session_start();
+date_default_timezone_set('Asia/Kolkata');
 
 try {
     his_ensure_discharge_template_schema($tenant_pdo);
@@ -326,10 +327,10 @@ input[type="date"], textarea { text-transform: none; }
     .print-bill-container .border-start, .print-bill-container .border-end { border-color: #000 !important; }
     .text-success, .text-danger { color: #000 !important; }
     
-    /* Professional hospital discharge document */
-    @page { size: A4 portrait; margin: 13mm 14mm 14mm; }
+    /* Professional hospital discharge document (margin:0 hides browser URL/IP header & footer) */
+    @page { size: A4 portrait; margin: 0; }
     * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
-    body { font-family: Arial, Helvetica, sans-serif !important; font-size: 9.5pt !important; line-height: 1.42 !important; color: #172033 !important; }
+    body { font-family: Arial, Helvetica, sans-serif !important; font-size: 9.5pt !important; line-height: 1.42 !important; color: #172033 !important; padding: 12mm 14mm !important; }
     .row.justify-content-center, .col-md-11, .col-lg-10 { display: block !important; width: 100% !important; max-width: 100% !important; margin: 0 !important; padding: 0 !important; }
     .card, .card-body { border: 0 !important; box-shadow: none !important; padding: 0 !important; margin: 0 !important; }
     .invoice-header { display: block !important; text-align: left !important; position: relative; border: 0 !important; border-bottom: 3px solid #173b67 !important; padding: 0 0 11px !important; margin: 0 0 15px !important; }
@@ -498,16 +499,28 @@ input[type="date"], textarea { text-transform: none; }
                     
                     <!-- HOSPITAL PRINT HEADER -->
                     <div class="print-only invoice-header">
-                        <h2><?= htmlspecialchars($_SESSION['org_name'] ?? 'HOSPITAL') ?></h2>
-                        <h6 id="printDocumentTitle"><?= htmlspecialchars($active_template_data['document_title'] ?? 'CLINICAL DISCHARGE SUMMARY') ?></h6>
-                        <div id="printHeaderSubtitle" style="font-size:8.5pt;color:#475569;margin-top:4px;font-weight:600;"><?= htmlspecialchars(($active_template_data['header_subtitle'] ?? '') ?: 'INPATIENT CARE & MEDICAL RECORD') ?></div>
+                        <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px;">
+                            <div>
+                                <h2><?= htmlspecialchars($_SESSION['org_name'] ?? 'HOSPITAL') ?></h2>
+                                <h6 id="printDocumentTitle"><?= htmlspecialchars($active_template_data['document_title'] ?? 'CLINICAL DISCHARGE SUMMARY') ?></h6>
+                                <div id="printHeaderSubtitle" style="font-size:8.5pt;color:#475569;margin-top:4px;font-weight:600;"><?= htmlspecialchars(($active_template_data['header_subtitle'] ?? '') ?: 'INPATIENT CARE & MEDICAL RECORD') ?></div>
+                            </div>
+                            <div style="text-align:right; font-size:8pt; color:#475569; font-weight:700; white-space:nowrap;">
+                                <div>PRINTED ON:</div>
+                                <div class="print-datetime-now" style="color:#172033;"><?= date('d-M-Y h:i A') ?></div>
+                            </div>
+                        </div>
                     </div>
 
+                    <?php
+                        $cleanDocName = preg_replace('/^DR\.?\s*/i', '', trim((string)($selected['doctor_name'] ?? '')));
+                        $pdfSaveTitle = preg_replace('/\s+/', '_', preg_replace('/[\/\\\\:*?"<>|]+/', '-', trim((string)$selected['fullname']) . '_' . trim((string)$selected['ipd_no']) . '_' . trim((string)$selected['uhid'])));
+                    ?>
                     <!-- PATIENT BANNER -->
                     <div class="dd-patient-banner d-flex justify-content-between gap-3 flex-wrap align-items-center">
                         <div>
-                            <div class="fw-bold fs-5 text-dark"><?= htmlspecialchars($selected['fullname']) ?></div>
-                            <div class="text-success font-monospace fw-bold" style="font-size: 12px;"><?= htmlspecialchars($selected['ipd_no']) ?> | <?= htmlspecialchars($selected['uhid']) ?></div>
+                            <div class="fw-bold fs-5 text-dark">NAME:- <?= htmlspecialchars($selected['fullname']) ?></div>
+                            <div class="text-success font-monospace fw-bold" style="font-size: 12px;">IPD NO.: <?= htmlspecialchars($selected['ipd_no']) ?> | UHID: <?= htmlspecialchars($selected['uhid']) ?></div>
                             <div class="small text-muted mt-1 print-only" style="font-size:10px;">
                                 <strong>ADMITTED:</strong> <?= date('d-M-Y h:i A', strtotime($selected['admission_date'])) ?><br>
                                 <?php if(!empty($selected['discharge_date'])): ?>
@@ -519,7 +532,7 @@ input[type="date"], textarea { text-transform: none; }
                         <div class="text-end d-flex flex-column align-items-end">
                             <div class="fw-bold text-danger fs-6">BED: <?= htmlspecialchars($selected['room_no'] . ' - ' .$selected['bed_no']) ?></div>
                             <div class="small text-dark fw-bold mb-1" style="font-size:10px;">
-                                DR. <?= htmlspecialchars(strtoupper($selected['doctor_name'])) ?>
+                                DR. <?= htmlspecialchars(strtoupper($cleanDocName ?: 'N/A')) ?>
                                 <?= !empty($selected['dept_name']) ? (' | ' . htmlspecialchars(strtoupper($selected['dept_name']))) : '' ?>
                             </div>
                             
@@ -759,12 +772,33 @@ function syncAllPrintMirrors() {
     });
 }
 
+const PDF_SAVE_TITLE = <?= json_encode($selected ? $pdfSaveTitle : '') ?>;
+if (PDF_SAVE_TITLE) {
+    document.title = PDF_SAVE_TITLE;
+}
+
+function updatePrintTimestamp() {
+    const now = new Date();
+    const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    let h = now.getHours();
+    const ampm = h >= 12 ? 'PM' : 'AM';
+    h = h % 12 || 12;
+    const formatted = String(now.getDate()).padStart(2, '0') + '-' + months[now.getMonth()] + '-' + now.getFullYear()
+        + ' ' + String(h).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0') + ' ' + ampm;
+    document.querySelectorAll('.print-datetime-now').forEach(el => { el.textContent = formatted; });
+    if (PDF_SAVE_TITLE) document.title = PDF_SAVE_TITLE;
+}
+
 function triggerPrintSummary() {
+    updatePrintTimestamp();
     syncAllPrintMirrors();
     window.print();
 }
 
-window.addEventListener('beforeprint', syncAllPrintMirrors);
+window.addEventListener('beforeprint', function () {
+    updatePrintTimestamp();
+    syncAllPrintMirrors();
+});
 
 function addMedicine() {
     let name = document.getElementById('med_name').value.trim().toUpperCase();
