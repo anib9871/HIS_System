@@ -195,3 +195,49 @@ if (!function_exists('his_match_discharge_template_id')) {
         }
     }
 }
+
+if (!function_exists('his_fetch_active_medicines')) {
+    function his_fetch_active_medicines(PDO $pdo, int $orgId, int $centerId): array
+    {
+        try {
+            $st = $pdo->prepare("
+                SELECT mm.id,
+                       mm.medicine_name,
+                       mm.generic_name,
+                       mm.strength,
+                       mm.default_qty,
+                       mm.dosage_form,
+                       mu.unit_name,
+                       fm.frequency_name,
+                       fm.frequency_code,
+                       md.duration_name
+                FROM master_medicines mm
+                LEFT JOIN master_units mu ON mu.id = mm.unit_id
+                LEFT JOIN frequency_master fm ON fm.id = mm.frequency_id
+                LEFT JOIN master_durations md ON md.id = mm.default_duration_id
+                WHERE mm.org_id = ?
+                  AND (mm.center_id = ? OR mm.center_id = 0 OR mm.center_id IS NULL)
+                  AND mm.status = 1
+                ORDER BY mm.medicine_name ASC
+            ");
+            $st->execute([$orgId, $centerId]);
+            $rows = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            foreach ($rows as &$r) {
+                $parts = [];
+                $strength = trim((string)($r['strength'] ?? ''));
+                $qty = trim((string)($r['default_qty'] ?? ''));
+                $unit = trim((string)($r['unit_name'] ?? ''));
+                $form = trim((string)($r['dosage_form'] ?? ''));
+                if ($strength !== '') $parts[] = $strength;
+                if ($qty !== '' && $qty !== '0') $parts[] = $qty . ($unit !== '' ? ' ' . $unit : '');
+                elseif ($unit !== '') $parts[] = $unit;
+                elseif ($form !== '') $parts[] = $form;
+                $r['dose_display'] = strtoupper(trim(implode(' / ', $parts)));
+            }
+            return $rows;
+        } catch (Throwable $e) {
+            return [];
+        }
+    }
+}
+
