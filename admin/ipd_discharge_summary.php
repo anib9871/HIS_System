@@ -225,6 +225,15 @@ input[type="date"], textarea { text-transform: none; }
 .dd-patient-banner { background:linear-gradient(135deg,#f0fdf4,#ffffff); border:1px solid #bbf7d0; border-radius:9px; padding:12px 15px; margin-bottom: 1rem; }
 .compact-input { min-height: 28px; height: 28px; font-size: 11px; padding: 2px 8px; }
 .form-label { font-size: 10px; font-weight: 800; color: #475569; }
+.ds-sub-heading { font-size: 11px; font-weight: 900; color: #173b67; background: #eef4fb; border-left: 4px solid #2563eb; padding: 5px 10px; border-radius: 4px; letter-spacing: .4px; text-transform: uppercase; margin-top: 4px; }
+.cf-value { text-transform: none !important; }
+.ds-alert-box { border-radius: 6px; padding: 10px 12px; font-size: 12px; }
+.ds-alert-danger { background: #fef2f2; border: 1px solid #fca5a5; border-left: 4px solid #dc2626; color: #7f1d1d; }
+.ds-alert-warning { background: #fffbeb; border: 1px solid #fcd34d; border-left: 4px solid #d97706; color: #78350f; }
+.ds-alert-info { background: #eff6ff; border: 1px solid #93c5fd; border-left: 4px solid #2563eb; color: #1e3a8a; }
+.ds-custom-table th { font-size: 10px; font-weight: 800; color: #173b67; background: #edf2f7; }
+.ds-custom-table td input { border: 1px solid transparent; background: transparent; width: 100%; font-size: 11px; padding: 2px 4px; }
+.ds-custom-table td input:focus { border-color: #93c5fd; background: #fff; outline: none; }
 .print-only { display: none; }
 
 /* ==========================================================
@@ -324,6 +333,17 @@ input[type="date"], textarea { text-transform: none; }
     .print-signatures span { color: #334155 !important; font-size: 7.5pt !important; font-weight: 700 !important; letter-spacing: .3px; }
     .auto-resize, .print-med-container, .print-bill-container, .print-signatures, .print-footer-note { page-break-inside: avoid; }
     .d-none { display: none !important; }
+    .ds-sub-heading { background: #edf2f7 !important; color: #173b67 !important; border-left: 3px solid #173b67 !important; padding: 4px 8px !important; font-size: 8.5pt !important; margin: 6px 0 2px !important; page-break-after: avoid; }
+    .ds-alert-danger { background: #fef2f2 !important; border: 1px solid #fca5a5 !important; border-left: 4px solid #dc2626 !important; color: #7f1d1d !important; padding: 7px 9px !important; page-break-inside: avoid; }
+    .ds-alert-warning { background: #fffbeb !important; border: 1px solid #fcd34d !important; border-left: 4px solid #d97706 !important; color: #78350f !important; padding: 7px 9px !important; page-break-inside: avoid; }
+    .ds-alert-info { background: #eff6ff !important; border: 1px solid #93c5fd !important; border-left: 4px solid #2563eb !important; color: #1e3a8a !important; padding: 7px 9px !important; page-break-inside: avoid; }
+    .ds-alert-box textarea { background: transparent !important; border: 0 !important; padding: 2px 0 0 !important; font-size: 8.5pt !important; color: inherit !important; }
+    .ds-custom-table { width: 100% !important; border-collapse: collapse !important; margin: 2px 0 !important; page-break-inside: avoid; }
+    .ds-custom-table th { background: #edf2f7 !important; color: #173b67 !important; border: 1px solid #cbd5e1 !important; padding: 5px 7px !important; font-size: 8pt !important; font-weight: 800 !important; }
+    .ds-custom-table td { border: 1px solid #dbe3ec !important; padding: 4px 6px !important; font-size: 8.5pt !important; color: #1e293b !important; }
+    .ds-custom-table td input { border: 0 !important; padding: 0 !important; font-size: 8.5pt !important; color: #1e293b !important; }
+    .print-signatures { display: flex !important; justify-content: space-between !important; gap: 24px !important; margin-top: 38px !important; page-break-inside: avoid; }
+    .print-signatures > div { flex: 1 1 0 !important; width: auto !important; text-align: center !important; }
     .print-footer-note { border: 1px dashed #94a3b8; background: #f8fafc !important; padding: 7px 10px; border-radius: 4px; font-size: 8.5pt; color: #1e293b; margin-top: 12px; }
 }
 </style>
@@ -440,7 +460,7 @@ input[type="date"], textarea { text-transform: none; }
                     <div class="print-only invoice-header">
                         <h2><?= htmlspecialchars($_SESSION['org_name'] ?? 'HOSPITAL') ?></h2>
                         <h6 id="printDocumentTitle"><?= htmlspecialchars($active_template_data['document_title'] ?? 'CLINICAL DISCHARGE SUMMARY') ?></h6>
-                        <div style="font-size:8pt;color:#64748b;margin-top:5px;font-weight:600;">INPATIENT CARE &amp; MEDICAL RECORD</div>
+                        <div id="printHeaderSubtitle" style="font-size:8.5pt;color:#475569;margin-top:4px;font-weight:600;"><?= htmlspecialchars(($active_template_data['header_subtitle'] ?? '') ?: 'INPATIENT CARE & MEDICAL RECORD') ?></div>
                     </div>
 
                     <!-- PATIENT BANNER -->
@@ -535,18 +555,21 @@ input[type="date"], textarea { text-transform: none; }
                                     <input type="text" id="med_name" list="medicineMasterList" autocomplete="off" class="form-control compact-input text-uppercase" placeholder="SEARCH MEDICINE FROM MASTER">
                                 </div>
                                 <div class="col-md-2">
-                                    <input type="text" id="med_dose" class="form-control compact-input text-uppercase" placeholder="DOSE">
+                                    <input type="text" id="med_dose" class="form-control compact-input text-uppercase" placeholder="DOSE / ROUTE">
                                 </div>
-                                <div class="col-md-3">
-                                    <input type="text" id="med_freq" class="form-control compact-input text-uppercase" placeholder="FREQ. (E.G. 1-0-1)">
+                                <div class="col-md-2">
+                                    <input type="text" id="med_freq" class="form-control compact-input text-uppercase" placeholder="FREQ. (1-0-1)">
                                 </div>
-                                <div class="col-md-3">
+                                <div class="col-md-2">
+                                    <input type="text" id="med_duration" class="form-control compact-input text-uppercase" placeholder="DURATION / NOTES">
+                                </div>
+                                <div class="col-md-2">
                                     <button type="button" class="btn btn-primary compact-input w-100 fw-bold" onclick="addMedicine()">ADD MEDS</button>
                                 </div>
                             </div>
                             <div class="table-responsive">
                                 <table class="table table-bordered bg-white table-sm mb-0" style="font-size: 11px;" id="medTable">
-                                    <thead class="table-light"><tr><th>MEDICINE</th><th>DOSE</th><th>FREQUENCY</th><th class="text-center print-hide">ACTION</th></tr></thead>
+                                    <thead class="table-light"><tr><th>MEDICINE / SUPPLEMENT</th><th>DOSE / ROUTE</th><th>FREQUENCY</th><th>DURATION / NOTES</th><th class="text-center print-hide">ACTION</th></tr></thead>
                                     <tbody></tbody>
                                 </table>
                             </div>
@@ -618,15 +641,17 @@ function addMedicine() {
     let name = document.getElementById('med_name').value.trim().toUpperCase();
     let dose = document.getElementById('med_dose').value.trim().toUpperCase();
     let freq = document.getElementById('med_freq').value.trim().toUpperCase();
+    let duration = document.getElementById('med_duration')?.value.trim().toUpperCase() || '';
 
     if(!name) { alert('Please enter medicine name'); return; }
 
-    medicineList.push({name: name, dose: dose, freq: freq});
+    medicineList.push({name: name, dose: dose, freq: freq, duration: duration});
     renderMedicineTable();
     
     document.getElementById('med_name').value = '';
     document.getElementById('med_dose').value = '';
     document.getElementById('med_freq').value = '';
+    if (document.getElementById('med_duration')) document.getElementById('med_duration').value = '';
     document.getElementById('med_name').focus();
 }
 
@@ -643,16 +668,17 @@ function renderMedicineTable() {
     if (!tbody) return;
 
     if(medicineList.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="4" class="text-center text-muted py-2 fw-bold" style="font-size: 9pt;">NO MEDICINES ADDED.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-2 fw-bold" style="font-size: 9pt;">NO MEDICINES ADDED.</td></tr>';
         return;
     }
 
     let html = '';
     medicineList.forEach((med, index) => {
         html += `<tr>
-            <td class="fw-bold align-middle">${med.name}</td>
-            <td class="align-middle">${med.dose}</td>
-            <td class="align-middle">${med.freq}</td>
+            <td class="fw-bold align-middle">${escHtml(med.name || '')}</td>
+            <td class="align-middle">${escHtml(med.dose || '')}</td>
+            <td class="align-middle">${escHtml(med.freq || '')}</td>
+            <td class="align-middle">${escHtml(med.duration || '')}</td>
             <td class="text-center print-hide"><button type="button" class="btn btn-sm btn-outline-danger py-0 px-2" onclick="removeMedicine(${index})"><i class="bi bi-trash"></i></button></td>
         </tr>`;
     });
@@ -734,6 +760,19 @@ function customFieldId(field, index) {
     return String(field.field_id || String(field.label || 'field_' + index).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || ('cf_field_' + index));
 }
 
+function addTableBlockRow(btn, colCount) {
+    const tbody = btn.closest('.ds-table-block')?.querySelector('tbody');
+    if (!tbody) return;
+    const tr = document.createElement('tr');
+    for (let c = 0; c < colCount; c++) {
+        tr.innerHTML += `<td><input type="text" class="cf-table-cell" value=""></td>`;
+    }
+    tr.innerHTML += `<td class="text-center print-hide" style="width:36px;"><button type="button" class="btn btn-sm btn-link text-danger p-0" onclick="this.closest('tr').remove(); syncCustomFields();"><i class="bi bi-x-lg"></i></button></td>`;
+    tbody.appendChild(tr);
+    tr.querySelectorAll('.cf-table-cell').forEach(inp => inp.addEventListener('input', syncCustomFields));
+    syncCustomFields();
+}
+
 function renderCustomFields(schema, values = {}) {
     const wrap = document.getElementById('secWrap_custom_fields');
     const container = document.getElementById('customFieldsContainer');
@@ -748,35 +787,99 @@ function renderCustomFields(schema, values = {}) {
     }
 
     wrap.classList.remove('d-none');
-    container.innerHTML = '<div class="row g-4" id="customFieldsGrid"></div>';
+    container.innerHTML = '<div class="row g-3" id="customFieldsGrid"></div>';
     const grid = document.getElementById('customFieldsGrid');
     const valObj = (values && typeof values === 'object') ? values : {};
 
     fields.forEach((field, index) => {
+        const type = field.type || 'text';
         const id = customFieldId(field, index);
+        const label = String(field.label || id);
+
+        if (type === 'heading') {
+            const hCol = document.createElement('div');
+            hCol.className = 'col-md-12';
+            hCol.innerHTML = `<div class="ds-sub-heading">${escHtml(label)}</div>`;
+            grid.appendChild(hCol);
+            return;
+        }
+
+        if (type === 'table') {
+            const cols = Array.isArray(field.columns) && field.columns.length ? field.columns : ['Parameter', 'Value'];
+            const presetRows = Array.isArray(field.preset_rows) ? field.preset_rows : [];
+            let savedRows = Array.isArray(valObj[id]) ? valObj[id] : null;
+            if (!savedRows || !savedRows.length) {
+                savedRows = presetRows.length
+                    ? presetRows.map(r => [r, ...cols.slice(1).map(() => '')])
+                    : [cols.map(() => '')];
+            }
+            const allowAdd = field.allow_add_rows !== false;
+
+            const tCol = document.createElement('div');
+            tCol.className = 'col-md-12 ds-table-block cf-table-wrapper';
+            tCol.setAttribute('data-field-id', id);
+
+            let rowsHtml = savedRows.map(rowArr => {
+                const cells = cols.map((_, ci) => `<td><input type="text" class="cf-table-cell ${ci === 0 ? 'fw-semibold' : ''}" value="${escHtml(rowArr[ci] ?? '')}"></td>`).join('');
+                const delBtn = allowAdd ? `<td class="text-center print-hide" style="width:36px;"><button type="button" class="btn btn-sm btn-link text-danger p-0" onclick="this.closest('tr').remove(); syncCustomFields();"><i class="bi bi-x-lg"></i></button></td>` : '';
+                return `<tr>${cells}${delBtn}</tr>`;
+            }).join('');
+
+            tCol.innerHTML = `
+                <div class="d-flex justify-content-between align-items-center mb-1">
+                    <label class="form-label mb-0">${escHtml(label)}</label>
+                    ${allowAdd ? `<button type="button" class="btn btn-sm btn-outline-primary py-0 px-2 print-hide" style="font-size:10px;" onclick="addTableBlockRow(this, ${cols.length})">+ ADD ROW</button>` : ''}
+                </div>
+                <div class="table-responsive">
+                    <table class="table table-bordered table-sm ds-custom-table mb-0">
+                        <thead><tr>${cols.map(c => `<th>${escHtml(c)}</th>`).join('')}${allowAdd ? '<th class="print-hide" style="width:36px;"></th>' : ''}</tr></thead>
+                        <tbody>${rowsHtml}</tbody>
+                    </table>
+                </div>
+            `;
+            grid.appendChild(tCol);
+            return;
+        }
+
+        if (type === 'alert') {
+            const tone = ['danger', 'warning', 'info'].includes(field.tone) ? field.tone : 'danger';
+            const alertText = valObj[id] !== undefined ? valObj[id] : (field.default_value || '');
+            const aCol = document.createElement('div');
+            aCol.className = 'col-md-12';
+            aCol.innerHTML = `
+                <div class="ds-alert-box ds-alert-${tone}">
+                    <div class="fw-bold small mb-1">${escHtml(label)}</div>
+                    <textarea class="form-control form-control-sm auto-resize cf-value border-0 bg-transparent p-0" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="0" rows="2">${escHtml(alertText)}</textarea>
+                </div>
+            `;
+            grid.appendChild(aCol);
+            return;
+        }
+
         const width = [4, 6, 12].includes(Number(field.grid_width)) ? Number(field.grid_width) : 6;
         const colClass = width === 12 ? 'col-md-12' : (width === 4 ? 'col-md-4' : 'col-md-6');
         const value = valObj[id] !== undefined ? valObj[id] : (field.default_value || '');
-        const type = field.type || 'text';
         const options = Array.isArray(field.options) ? field.options : [];
-        const label = String(field.label || id);
+        const placeholder = String(field.placeholder || '');
         const reqFlag = field.required ? '1' : '0';
 
         const col = document.createElement('div');
         col.className = colClass;
         let control = '';
         if (type === 'textarea') {
-            control = `<textarea class="form-control text-uppercase auto-resize cf-value" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}" rows="2">${escHtml(Array.isArray(value) ? value.join(', ') : value)}</textarea>`;
+            control = `<textarea class="form-control auto-resize cf-value" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}" placeholder="${escHtml(placeholder)}" rows="2">${escHtml(Array.isArray(value) ? value.join(', ') : value)}</textarea>`;
+        } else if (type === 'date') {
+            control = `<input type="date" class="form-control cf-value" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}" value="${escHtml(Array.isArray(value) ? '' : value)}">`;
         } else if (type === 'select') {
-            control = `<select class="form-select text-uppercase cf-value" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}"><option value="">-- SELECT --</option>${options.map(o => `<option value="${escHtml(o)}" ${String(value) === String(o) ? 'selected' : ''}>${escHtml(o)}</option>`).join('')}</select>`;
+            control = `<select class="form-select cf-value" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}"><option value="">-- SELECT --</option>${options.map(o => `<option value="${escHtml(o)}" ${String(value) === String(o) ? 'selected' : ''}>${escHtml(o)}</option>`).join('')}</select>`;
         } else if (type === 'multiselect') {
             const vals = Array.isArray(value) ? value.map(String) : String(value || '').split(/[\r\n,]+/).map(v => v.trim()).filter(Boolean);
             control = `
-                <select class="form-select text-uppercase cf-value print-hide" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}" multiple size="3">${options.map(o => `<option value="${escHtml(o)}" ${vals.includes(String(o)) ? 'selected' : ''}>${escHtml(o)}</option>`).join('')}</select>
+                <select class="form-select cf-value print-hide" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}" multiple size="3">${options.map(o => `<option value="${escHtml(o)}" ${vals.includes(String(o)) ? 'selected' : ''}>${escHtml(o)}</option>`).join('')}</select>
                 <div class="print-only form-control cf-multiselect-print">${escHtml(vals.join(', '))}</div>
             `;
         } else {
-            control = `<input type="text" class="form-control text-uppercase cf-value" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}" value="${escHtml(Array.isArray(value) ? value.join(', ') : value)}">`;
+            control = `<input type="text" class="form-control cf-value" data-field-id="${escHtml(id)}" data-field-label="${escHtml(label)}" data-required="${reqFlag}" placeholder="${escHtml(placeholder)}" value="${escHtml(Array.isArray(value) ? value.join(', ') : value)}">`;
         }
 
         col.innerHTML = `<label class="form-label">${escHtml(label)}${field.required ? ' *' : ''}</label>${control}`;
@@ -798,6 +901,9 @@ function renderCustomFields(schema, values = {}) {
             });
         }
     });
+    container.querySelectorAll('.cf-table-cell').forEach(inp => {
+        inp.addEventListener('input', syncCustomFields);
+    });
     syncCustomFields();
 }
 
@@ -808,6 +914,16 @@ function collectCustomFieldValues() {
         if (!id) return;
         if (el.multiple) values[id] = Array.from(el.selectedOptions).map(o => o.value).filter(Boolean);
         else values[id] = el.value.trim();
+    });
+    document.querySelectorAll('#customFieldsContainer .cf-table-wrapper').forEach(tblWrap => {
+        const id = tblWrap.getAttribute('data-field-id');
+        if (!id) return;
+        const matrix = [];
+        tblWrap.querySelectorAll('tbody tr').forEach(tr => {
+            const rowVals = Array.from(tr.querySelectorAll('.cf-table-cell')).map(inp => inp.value.trim());
+            matrix.push(rowVals);
+        });
+        values[id] = matrix;
     });
     return values;
 }
@@ -837,12 +953,24 @@ function applySectionVisibility(visMap) {
     });
 }
 
+function renderSignatures(labels) {
+    const wrap = document.getElementById('secWrap_signatures');
+    if (!wrap) return;
+    const list = (Array.isArray(labels) && labels.length) ? labels : ["DOCTOR'S SIGNATURE", "PATIENT / RELATIVE SIGNATURE"];
+    wrap.innerHTML = list.map(lbl => `<div><hr><span>${escHtml(lbl)}</span></div>`).join('');
+}
+
 function applyTemplatePayload(t, opts = {}) {
     const hiddenTpl = document.getElementById('form_template_id');
     if (hiddenTpl) hiddenTpl.value = String(t.template_id || '');
 
     const titleEl = document.getElementById('printDocumentTitle');
     if (titleEl) titleEl.textContent = t.document_title || 'CLINICAL DISCHARGE SUMMARY';
+
+    const subEl = document.getElementById('printHeaderSubtitle');
+    if (subEl) subEl.textContent = (t.header_subtitle && t.header_subtitle.trim() !== '') ? t.header_subtitle.trim() : 'INPATIENT CARE & MEDICAL RECORD';
+
+    renderSignatures(t.signature_labels || []);
 
     const footerEl = document.getElementById('printFooterNote');
     if (footerEl) {
@@ -897,7 +1025,8 @@ function applyTemplatePayload(t, opts = {}) {
         medicineList = tMeds.map(m => ({
             name: String(m.name || '').toUpperCase(),
             dose: String(m.dose || '').toUpperCase(),
-            freq: String(m.freq || '').toUpperCase()
+            freq: String(m.freq || '').toUpperCase(),
+            duration: String(m.duration || '').toUpperCase()
         }));
         renderMedicineTable();
     }
@@ -910,6 +1039,9 @@ function onTemplateDropdownChange(explicitApply = false) {
         document.getElementById('form_template_id').value = '';
         const titleEl = document.getElementById('printDocumentTitle');
         if (titleEl) titleEl.textContent = 'CLINICAL DISCHARGE SUMMARY';
+        const subEl = document.getElementById('printHeaderSubtitle');
+        if (subEl) subEl.textContent = 'INPATIENT CARE & MEDICAL RECORD';
+        renderSignatures([]);
         const footerEl = document.getElementById('printFooterNote');
         if (footerEl) { footerEl.innerHTML = ''; footerEl.classList.add('d-none'); }
         applySectionVisibility(null);
