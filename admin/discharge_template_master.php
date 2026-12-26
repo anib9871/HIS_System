@@ -40,9 +40,13 @@ $standardSections = his_discharge_standard_sections();
    ========================================================== */
 if (isset($_GET['ajax']) && $_GET['ajax'] === 'get_medicines') {
     header('Content-Type: application/json; charset=utf-8');
+    $submasters = his_fetch_med_submasters($tenant_pdo, $org_id, $center_id);
     echo json_encode([
         'ok' => true,
         'medicines' => his_fetch_active_medicines($tenant_pdo, $org_id, $center_id),
+        'frequencies' => $submasters['frequencies'],
+        'durations' => $submasters['durations'],
+        'units' => $submasters['units'],
     ], JSON_UNESCAPED_UNICODE);
     exit;
 }
@@ -308,6 +312,7 @@ try {
 } catch (Throwable $e) {}
 
 $medicines = his_fetch_active_medicines($tenant_pdo, $org_id, $center_id);
+$med_submasters = his_fetch_med_submasters($tenant_pdo, $org_id, $center_id);
 
 try {
     $st = $tenant_pdo->prepare("
@@ -546,6 +551,21 @@ require_once __DIR__ . '/layout_header.php';
                             <datalist id="templateMedMasterList">
                                 <?php foreach ($medicines as $m): ?>
                                     <option value="<?= htmlspecialchars($m['medicine_name'], ENT_QUOTES) ?>"></option>
+                                <?php endforeach; ?>
+                            </datalist>
+                            <datalist id="templateUnitMasterList">
+                                <?php foreach ($med_submasters['units'] as $u): ?>
+                                    <option value="<?= htmlspecialchars(strtoupper((string)$u['unit_name']), ENT_QUOTES) ?>"></option>
+                                <?php endforeach; ?>
+                            </datalist>
+                            <datalist id="templateFreqMasterList">
+                                <?php foreach ($med_submasters['frequencies'] as $f): ?>
+                                    <option value="<?= htmlspecialchars(strtoupper((string)$f['frequency_name']), ENT_QUOTES) ?>"></option>
+                                <?php endforeach; ?>
+                            </datalist>
+                            <datalist id="templateDurationMasterList">
+                                <?php foreach ($med_submasters['durations'] as $d): ?>
+                                    <option value="<?= htmlspecialchars(strtoupper((string)$d['duration_name']), ENT_QUOTES) ?>"></option>
                                 <?php endforeach; ?>
                             </datalist>
                             <div id="medRowsContainer"></div>
@@ -887,15 +907,15 @@ function addMedRow(med = {}) {
             </div>
             <div class="col-md-2">
                 <label class="form-label">Dose / Route</label>
-                <input type="text" class="form-control form-control-sm med-dose text-uppercase" value="${escHtml(med.dose || '')}" placeholder="400 IU / PO">
+                <input type="text" list="templateUnitMasterList" class="form-control form-control-sm med-dose text-uppercase" value="${escHtml(med.dose || '')}" placeholder="400 IU / PO">
             </div>
             <div class="col-md-2">
                 <label class="form-label">Frequency</label>
-                <input type="text" class="form-control form-control-sm med-freq text-uppercase" value="${escHtml(med.freq || '')}" placeholder="Once daily">
+                <input type="text" list="templateFreqMasterList" class="form-control form-control-sm med-freq text-uppercase" value="${escHtml(med.freq || '')}" placeholder="Select / Type Frequency">
             </div>
             <div class="col-md-3">
                 <label class="form-label">Duration / Notes</label>
-                <input type="text" class="form-control form-control-sm med-duration text-uppercase" value="${escHtml(med.duration || '')}" placeholder="Continue till 1 yr / Taper">
+                <input type="text" list="templateDurationMasterList" class="form-control form-control-sm med-duration text-uppercase" value="${escHtml(med.duration || '')}" placeholder="Select / Type Duration">
             </div>
             <div class="col-md-1 text-end">
                 <button type="button" class="btn btn-sm btn-outline-danger w-100" onclick="this.closest('.med-template-row').remove(); updateEmptyHints();" title="Remove">
@@ -934,6 +954,18 @@ function refreshTemplateMedicines(btn) {
                 const dl = document.getElementById('templateMedMasterList');
                 if (dl) {
                     dl.innerHTML = TEMPLATE_MEDS_MASTER.map(m => `<option value="${escHtml(m.medicine_name)}"></option>`).join('');
+                }
+                const ul = document.getElementById('templateUnitMasterList');
+                if (ul && Array.isArray(res.units)) {
+                    ul.innerHTML = res.units.map(u => `<option value="${escHtml(String(u.unit_name || '').toUpperCase())}"></option>`).join('');
+                }
+                const fl = document.getElementById('templateFreqMasterList');
+                if (fl && Array.isArray(res.frequencies)) {
+                    fl.innerHTML = res.frequencies.map(f => `<option value="${escHtml(String(f.frequency_name || '').toUpperCase())}"></option>`).join('');
+                }
+                const drl = document.getElementById('templateDurationMasterList');
+                if (drl && Array.isArray(res.durations)) {
+                    drl.innerHTML = res.durations.map(d => `<option value="${escHtml(String(d.duration_name || '').toUpperCase())}"></option>`).join('');
                 }
                 Swal.fire({ icon: 'success', title: 'Medicines Refreshed', text: TEMPLATE_MEDS_MASTER.length + ' medicines loaded.', timer: 1200, showConfirmButton: false });
             }
