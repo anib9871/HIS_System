@@ -225,6 +225,7 @@ $module_hierarchy = [
             'ipd_nurse' => ['name' => 'Nurse Station', 'desc' => 'Nursing and patient care'],
 
             'ipd_bill' => ['name' => 'IPD Billing', 'desc' => 'In-patient billing'],
+            'ipd_bill_templates' => ['name' => 'Billing Templates', 'desc' => 'Create custom IPD billing templates'],
 
             'ipd_discharge' => ['name' => 'Discharge Summary', 'desc' => 'Patient discharge and summary'],
             'ipd_discharge_templates' => ['name' => 'Discharge Templates', 'desc' => 'Create custom discharge summary templates'],
@@ -326,6 +327,7 @@ $flat_submenus = [
     'ipd_nurse' => 'Nurse Station',
 
     'ipd_bill' => 'IPD Billing',
+    'ipd_bill_templates' => 'Billing Templates',
 
     'ipd_discharge' => 'Discharge Summary',
     'ipd_discharge_templates' => 'Discharge Templates',
