@@ -9,6 +9,7 @@ require_once __DIR__ . '/../config/billing_template_helper.php';
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
+date_default_timezone_set('Asia/Kolkata');
 
 $org_id = (int)($_SESSION['org_id'] ?? 1);
 $center_id = (int)($_SESSION['center_id'] ?? 1);
@@ -317,13 +318,14 @@ $patients_list = [];
 try {
     $q = $tenant_pdo->prepare("
         SELECT a.*, p.uhid, p.fullname, p.gender, p.age, bd.bed_no, r.room_no, r.category_id AS room_category_id,
-               rc.category_name AS room_category_name, d.full_name AS doctor_name
+               rc.category_name AS room_category_name, d.full_name AS doctor_name, dept.dept_name
         FROM ipd_admissions a
         JOIN patient_master p ON p.patient_id = a.patient_id
         JOIN master_beds bd ON a.bed_id = bd.id
         JOIN master_rooms r ON bd.room_id = r.id
         LEFT JOIN master_room_categories rc ON rc.id = r.category_id
         LEFT JOIN master_doctors d ON d.id = a.doctor_id
+        LEFT JOIN master_departments dept ON dept.id = a.department_id
         WHERE a.org_id = ? AND a.center_id = ? 
         ORDER BY a.status DESC, a.admission_date DESC 
         LIMIT 50
@@ -338,18 +340,6 @@ try {
 } catch (Exception $e) {}
 
 $billing_templates = [];
-try {
-    $btStmt = $tenant_pdo->prepare("
-        SELECT btm.*, rc.category_name, d.dept_name
-        FROM billing_template_master btm
-        LEFT JOIN master_room_categories rc ON rc.id = btm.room_category_id
-        LEFT JOIN master_departments d ON d.id = btm.department_id
-        WHERE btm.org_id = ? AND (btm.center_id = ? OR btm.center_id = 0 OR btm.center_id IS NULL) AND btm.status = 1
-        ORDER BY btm.template_name ASC
-    ");
-    $btStmt->execute([$org_id, $center_id]);
-    $billing_templates = $btStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
-} catch (Throwable $e) {}
 
 /* ==========================================================
    SELECTED PATIENT DETAILS & BILLING DATA
@@ -408,6 +398,45 @@ if ($selected_ipd_id > 0) {
         $tpa_preauth = $bill_meta ? max(0, (float)$bill_meta['tpa_preauth_amount']) : 0;
         $balance_due = $net_charges - $advance_paid - $tpa_preauth;
 
+        $ptDeptId = (int)($selected['department_id'] ?? 0);
+        $ptRoomCatId = (int)($selected['room_category_id'] ?? 0);
+
+        // Department-strict & ward-matching template filtering: never show another department's template
+        try {
+            if ($ptDeptId > 0) {
+                $btStmt = $tenant_pdo->prepare("
+                    SELECT btm.*, rc.category_name, d.dept_name
+                    FROM billing_template_master btm
+                    LEFT JOIN master_room_categories rc ON rc.id = btm.room_category_id
+                    LEFT JOIN master_departments d ON d.id = btm.department_id
+                    WHERE btm.org_id = ?
+                      AND (btm.center_id = ? OR btm.center_id = 0 OR btm.center_id IS NULL)
+                      AND btm.status = 1
+                      AND btm.department_id = ?
+                      AND (btm.room_category_id IS NULL OR btm.room_category_id = 0 OR ? <= 0 OR btm.room_category_id = ?)
+                    ORDER BY btm.template_name ASC
+                ");
+                $btStmt->execute([$org_id, $center_id, $ptDeptId, $ptRoomCatId, $ptRoomCatId]);
+                $billing_templates = $btStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            }
+            if (empty($billing_templates)) {
+                $btStmt = $tenant_pdo->prepare("
+                    SELECT btm.*, rc.category_name, d.dept_name
+                    FROM billing_template_master btm
+                    LEFT JOIN master_room_categories rc ON rc.id = btm.room_category_id
+                    LEFT JOIN master_departments d ON d.id = btm.department_id
+                    WHERE btm.org_id = ?
+                      AND (btm.center_id = ? OR btm.center_id = 0 OR btm.center_id IS NULL)
+                      AND btm.status = 1
+                      AND (btm.department_id IS NULL OR btm.department_id = 0)
+                      AND (btm.room_category_id IS NULL OR btm.room_category_id = 0 OR ? <= 0 OR btm.room_category_id = ?)
+                    ORDER BY btm.template_name ASC
+                ");
+                $btStmt->execute([$org_id, $center_id, $ptRoomCatId, $ptRoomCatId]);
+                $billing_templates = $btStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            }
+        } catch (Throwable $e) {}
+
         if ($bill_meta && !empty($bill_meta['template_id'])) {
             $active_template_id = (int)$bill_meta['template_id'];
         } else {
@@ -456,8 +485,8 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
    CLEAN & PROFESSIONAL PRINT CSS
    ========================================================== */
 @media print {
-    @page { margin: 12mm; size: A4 portrait; }
-    body { background: #fff !important; font-size: 10pt; color: #000; font-family: Arial, Helvetica, sans-serif; }
+    @page { margin: 0; size: A4 portrait; }
+    body { background: #fff !important; font-size: 10pt; color: #000; font-family: Arial, Helvetica, sans-serif; padding: 12mm 14mm !important; }
     .print-hide, .sidebar, .topbar, header, nav, footer, .col-md-3, .btn, .add-charge-section, .card-header, #patientSearch, .bill-summary-container {
         display: none !important;
     }
@@ -560,7 +589,7 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                         <a href="billing_template_master.php" class="btn btn-sm btn-outline-secondary fw-bold" style="font-size:10px;">
                             <i class="bi bi-gear me-1"></i> MANAGE TEMPLATES
                         </a>
-                        <button type="button" class="btn btn-sm btn-dark fw-bold" style="font-size:10px;" onclick="window.print()">
+                        <button type="button" class="btn btn-sm btn-dark fw-bold" style="font-size:10px;" onclick="triggerPrintBill()">
                             <i class="bi bi-printer me-1"></i> <?= $is_admitted ? 'PRINT BILL' : 'PRINT FINAL BILL' ?>
                         </button>
                     </div>
@@ -577,28 +606,40 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                     
                     <!-- HOSPITAL PRINT HEADER -->
                     <div class="print-only invoice-header">
-                        <h2><?= htmlspecialchars($_SESSION['org_name'] ?? 'HOSPITAL INVOICE') ?></h2>
-                        <h6><?= htmlspecialchars($billTitle) ?></h6>
-                        <?php if ($billSub !== ''): ?>
-                            <div style="font-size:8.5pt; color:#555; margin-top:3px;"><?= htmlspecialchars($billSub) ?></div>
-                        <?php endif; ?>
+                        <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px;">
+                            <div>
+                                <h2><?= htmlspecialchars($_SESSION['org_name'] ?? 'HOSPITAL INVOICE') ?></h2>
+                                <h6><?= htmlspecialchars($billTitle) ?></h6>
+                                <?php if ($billSub !== ''): ?>
+                                    <div style="font-size:8.5pt; color:#555; margin-top:3px;"><?= htmlspecialchars($billSub) ?></div>
+                                <?php endif; ?>
+                            </div>
+                            <div style="text-align:right; font-size:8pt; color:#475569; font-weight:700; white-space:nowrap;">
+                                <div>PRINTED ON:</div>
+                                <div class="print-datetime-now" style="color:#111;"><?= date('d-M-Y h:i A') ?></div>
+                            </div>
+                        </div>
                     </div>
 
+                    <?php
+                        $cleanBillDoc = preg_replace('/^DR\.?\s*/i', '', trim((string)($selected['doctor_name'] ?? '')));
+                        $pdfBillTitle = preg_replace('/\s+/', '_', preg_replace('/[\/\\\\:*?"<>|]+/', '-', trim((string)$selected['fullname']) . '_' . trim((string)$selected['ipd_no']) . '_' . trim((string)$selected['uhid'])));
+                    ?>
                     <!-- PATIENT BANNER -->
                     <div class="dd-patient-banner d-flex justify-content-between flex-wrap gap-2">
                         <div>
                             <div class="fw-bold fs-5 text-dark" style="margin-bottom: 3px;">
-                                <?= htmlspecialchars($selected['fullname']) ?>
+                                NAME:- <?= htmlspecialchars($selected['fullname']) ?>
                                 <span class="text-muted fw-normal" style="font-size:12px;">(<?= htmlspecialchars(($selected['age'] ?? '') . '/' . substr((string)($selected['gender'] ?? ''), 0, 1)) ?>)</span>
                             </div>
                             <div class="text-primary font-monospace fw-bold" style="font-size: 12px; margin-bottom: 4px;">
-                                UHID / IP NO.: <?= htmlspecialchars($selected['uhid']) ?> / <?= htmlspecialchars($selected['ipd_no']) ?>
+                                IPD NO.: <?= htmlspecialchars($selected['ipd_no']) ?> | UHID: <?= htmlspecialchars($selected['uhid']) ?>
                             </div>
                             <div class="small text-muted keep-case" style="font-size:11px; line-height: 1.45;">
                                 <strong>Admission – Discharge:</strong> <?= date('d M Y', strtotime($selected['admission_date'])) ?>
                                 – <?= !$is_admitted && !empty($selected['discharge_date']) ? date('d M Y', strtotime($selected['discharge_date'])) : 'Admitted' ?>
                                 (<?= $stay_days ?> day<?= $stay_days === 1 ? '' : 's' ?>)<br>
-                                <strong>Treating Consultant:</strong> Dr. <?= htmlspecialchars($selected['doctor_name'] ?? 'N/A') ?><br>
+                                <strong>Treating Consultant:</strong> Dr. <?= htmlspecialchars($cleanBillDoc ?: 'N/A') ?><br>
                                 <?php if (!empty($billOpts['show_tpa_section'])): ?>
                                     <strong>TPA / Insurer &amp; Policy:</strong>
                                     <?= !empty($bill_meta['tpa_insurer'])
@@ -918,6 +959,30 @@ window.confirmDischarge = function() {
         }
     });
 };
+
+const PDF_BILL_TITLE = <?= json_encode($selected ? $pdfBillTitle : '') ?>;
+if (PDF_BILL_TITLE) {
+    document.title = PDF_BILL_TITLE;
+}
+
+function updateBillPrintTimestamp() {
+    const now = new Date();
+    const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    let h = now.getHours();
+    const ampm = h >= 12 ? 'PM' : 'AM';
+    h = h % 12 || 12;
+    const formatted = String(now.getDate()).padStart(2, '0') + '-' + months[now.getMonth()] + '-' + now.getFullYear()
+        + ' ' + String(h).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0') + ' ' + ampm;
+    document.querySelectorAll('.print-datetime-now').forEach(el => { el.textContent = formatted; });
+    if (PDF_BILL_TITLE) document.title = PDF_BILL_TITLE;
+}
+
+function triggerPrintBill() {
+    updateBillPrintTimestamp();
+    window.print();
+}
+
+window.addEventListener('beforeprint', updateBillPrintTimestamp);
 
 document.getElementById('patientSearch')?.addEventListener('keyup', function() {
     let filter = this.value.toUpperCase();
