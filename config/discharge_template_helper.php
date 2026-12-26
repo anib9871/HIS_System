@@ -241,3 +241,45 @@ if (!function_exists('his_fetch_active_medicines')) {
     }
 }
 
+if (!function_exists('his_fetch_med_submasters')) {
+    function his_fetch_med_submasters(PDO $pdo, int $orgId, int $centerId): array
+    {
+        $out = ['frequencies' => [], 'durations' => [], 'units' => []];
+        try {
+            $st = $pdo->prepare("
+                SELECT id, frequency_name, frequency_code
+                FROM frequency_master
+                WHERE org_id = ? AND (center_id = ? OR center_id = 0 OR center_id IS NULL) AND status = 1
+                ORDER BY frequency_name ASC
+            ");
+            $st->execute([$orgId, $centerId]);
+            $out['frequencies'] = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        } catch (Throwable $e) {}
+
+        try {
+            $st = $pdo->prepare("
+                SELECT id, duration_name
+                FROM master_durations
+                WHERE org_id = ? AND (center_id = ? OR center_id = 0 OR center_id IS NULL) AND status = 1
+                ORDER BY duration_name ASC
+            ");
+            $st->execute([$orgId, $centerId]);
+            $out['durations'] = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        } catch (Throwable $e) {}
+
+        try {
+            $st = $pdo->prepare("
+                SELECT id, unit_name
+                FROM master_units
+                WHERE org_id = ? AND (center_id = ? OR center_id = 0 OR center_id IS NULL) AND status = 1
+                ORDER BY unit_name ASC
+            ");
+            $st->execute([$orgId, $centerId]);
+            $out['units'] = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        } catch (Throwable $e) {}
+
+        return $out;
+    }
+}
+
+
