@@ -25,9 +25,13 @@ $err = ''; $success = '';
    ========================================================== */
 if (isset($_GET['ajax']) && $_GET['ajax'] === 'get_medicines') {
     header('Content-Type: application/json; charset=utf-8');
+    $subs = his_fetch_med_submasters($tenant_pdo, $org_id, $center_id);
     echo json_encode([
-        'ok' => true,
-        'medicines' => his_fetch_active_medicines($tenant_pdo, $org_id, $center_id),
+        'ok'          => true,
+        'medicines'   => his_fetch_active_medicines($tenant_pdo, $org_id, $center_id),
+        'frequencies' => $subs['frequencies'],
+        'durations'   => $subs['durations'],
+        'units'       => $subs['units'],
     ], JSON_UNESCAPED_UNICODE);
     exit;
 }
@@ -136,6 +140,7 @@ try {
    FETCH ACTIVE MEDICINES WITH DOSE / FREQ / DURATION
    ========================================================== */
 $active_medicines = his_fetch_active_medicines($tenant_pdo, $org_id, $center_id);
+$med_submasters = his_fetch_med_submasters($tenant_pdo, $org_id, $center_id);
 
 /* ==========================================================
    FETCH SINGLE SELECTED PATIENT DETAILS (IF ANY)
@@ -608,11 +613,16 @@ input[type="date"], textarea { text-transform: none; }
                                 <option value="<?= htmlspecialchars($m['medicine_name'], ENT_QUOTES) ?>"></option>
                             <?php endforeach; ?>
                         </datalist>
+                        <datalist id="unitMasterList">
+                            <?php foreach($med_submasters['units'] as $u): ?>
+                                <option value="<?= htmlspecialchars($u['unit_name'], ENT_QUOTES) ?>"></option>
+                            <?php endforeach; ?>
+                        </datalist>
 
                         <div class="mt-4 border rounded p-3 bg-light print-med-container" id="secWrap_medications">
                             <div class="d-flex justify-content-between align-items-center mb-2">
                                 <h6 class="fw-bold text-dark small mb-0"><i class="bi bi-capsule text-primary me-2"></i>DISCHARGE MEDICATIONS (TO TAKE AT HOME)</h6>
-                                <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2 print-hide" style="font-size:10px;" onclick="refreshDischargeMedicines(this)" title="Reload latest medicines from Medicine Master">
+                                <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2 print-hide" style="font-size:10px;" onclick="refreshDischargeMedicines(this)" title="Reload latest medicines, frequencies &amp; durations from Masters">
                                     <i class="bi bi-arrow-clockwise"></i> REFRESH MEDS
                                 </button>
                             </div>
@@ -621,13 +631,23 @@ input[type="date"], textarea { text-transform: none; }
                                     <input type="text" id="med_name" list="medicineMasterList" autocomplete="off" class="form-control compact-input text-uppercase" placeholder="SEARCH MEDICINE FROM MASTER" oninput="autoFillDischargeMed()" onchange="autoFillDischargeMed()">
                                 </div>
                                 <div class="col-md-2">
-                                    <input type="text" id="med_dose" class="form-control compact-input text-uppercase" placeholder="DOSE / ROUTE">
+                                    <input type="text" id="med_dose" list="unitMasterList" autocomplete="off" class="form-control compact-input text-uppercase" placeholder="DOSE / UNIT">
                                 </div>
                                 <div class="col-md-2">
-                                    <input type="text" id="med_freq" class="form-control compact-input text-uppercase" placeholder="FREQ. (1-0-1)">
+                                    <select id="med_freq" class="form-select compact-input text-uppercase">
+                                        <option value="">-- FREQUENCY --</option>
+                                        <?php foreach($med_submasters['frequencies'] as $f): ?>
+                                            <option value="<?= htmlspecialchars(strtoupper($f['frequency_name']), ENT_QUOTES) ?>"><?= htmlspecialchars(strtoupper($f['frequency_name'])) ?></option>
+                                        <?php endforeach; ?>
+                                    </select>
                                 </div>
                                 <div class="col-md-2">
-                                    <input type="text" id="med_duration" class="form-control compact-input text-uppercase" placeholder="DURATION / NOTES">
+                                    <select id="med_duration" class="form-select compact-input text-uppercase">
+                                        <option value="">-- DURATION --</option>
+                                        <?php foreach($med_submasters['durations'] as $d): ?>
+                                            <option value="<?= htmlspecialchars(strtoupper($d['duration_name']), ENT_QUOTES) ?>"><?= htmlspecialchars(strtoupper($d['duration_name'])) ?></option>
+                                        <?php endforeach; ?>
+                                    </select>
                                 </div>
                                 <div class="col-md-2">
                                     <button type="button" class="btn btn-primary compact-input w-100 fw-bold" onclick="addMedicine()">ADD MEDS</button>
@@ -700,9 +720,61 @@ input[type="date"], textarea { text-transform: none; }
     window.onload = function() { syncAllPrintMirrors(); window.print(); };
 <?php endif; ?>
 
-// Medication Logic + Master Auto-Fill
+// Medication Logic + Master Auto-Fill + Dropdown Submasters
 let ACTIVE_MEDICINES_MASTER = <?= json_encode($active_medicines, JSON_UNESCAPED_UNICODE) ?>;
+let FREQUENCY_MASTER_LIST   = <?= json_encode(array_values(array_map(fn($f) => strtoupper((string)$f['frequency_name']), $med_submasters['frequencies'])), JSON_UNESCAPED_UNICODE) ?>;
+let DURATION_MASTER_LIST    = <?= json_encode(array_values(array_map(fn($d) => strtoupper((string)$d['duration_name']), $med_submasters['durations'])), JSON_UNESCAPED_UNICODE) ?>;
+let UNIT_MASTER_LIST        = <?= json_encode(array_values(array_map(fn($u) => strtoupper((string)$u['unit_name']), $med_submasters['units'])), JSON_UNESCAPED_UNICODE) ?>;
 let medicineList = <?= json_encode($rx_items) ?>;
+
+function setSelectOrAddOption(selectEl, value) {
+    if (!selectEl) return;
+    const val = String(value || '').trim().toUpperCase();
+    if (!val) {
+        selectEl.value = '';
+        return;
+    }
+    const exists = Array.from(selectEl.options).some(o => o.value.toUpperCase() === val);
+    if (!exists) {
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = val;
+        selectEl.appendChild(opt);
+    }
+    selectEl.value = val;
+}
+
+function buildMasterSelectOptions(masterArr, currentVal, emptyLabel) {
+    const val = String(currentVal || '').trim().toUpperCase();
+    const list = Array.isArray(masterArr) ? [...masterArr] : [];
+    if (val && !list.some(v => v.toUpperCase() === val)) {
+        list.unshift(val);
+    }
+    let html = `<option value="">${emptyLabel}</option>`;
+    list.forEach(item => {
+        const upper = String(item || '').trim().toUpperCase();
+        if (!upper) return;
+        html += `<option value="${escHtml(upper)}" ${upper === val ? 'selected' : ''}>${escHtml(upper)}</option>`;
+    });
+    return html;
+}
+
+function rebuildAddMedDropdowns() {
+    const freqSel = document.getElementById('med_freq');
+    const durSel  = document.getElementById('med_duration');
+    if (freqSel) {
+        const prev = freqSel.value;
+        freqSel.innerHTML = buildMasterSelectOptions(FREQUENCY_MASTER_LIST, prev, '-- FREQUENCY --');
+    }
+    if (durSel) {
+        const prev = durSel.value;
+        durSel.innerHTML = buildMasterSelectOptions(DURATION_MASTER_LIST, prev, '-- DURATION --');
+    }
+    const uDl = document.getElementById('unitMasterList');
+    if (uDl) {
+        uDl.innerHTML = UNIT_MASTER_LIST.map(u => `<option value="${escHtml(u)}"></option>`).join('');
+    }
+}
 
 function autoFillDischargeMed() {
     const val = (document.getElementById('med_name')?.value || '').trim().toUpperCase();
@@ -714,10 +786,10 @@ function autoFillDischargeMed() {
     const durEl  = document.getElementById('med_duration');
     if (doseEl && match.dose_display) doseEl.value = match.dose_display;
     if (freqEl && (match.frequency_name || match.frequency_code)) {
-        freqEl.value = String(match.frequency_name || match.frequency_code).toUpperCase();
+        setSelectOrAddOption(freqEl, match.frequency_name || match.frequency_code);
     }
     if (durEl && match.duration_name) {
-        durEl.value = String(match.duration_name).toUpperCase();
+        setSelectOrAddOption(durEl, match.duration_name);
     }
 }
 
@@ -728,11 +800,17 @@ function refreshDischargeMedicines(btn) {
         .then(res => {
             if (res.ok && Array.isArray(res.medicines)) {
                 ACTIVE_MEDICINES_MASTER = res.medicines;
+                if (Array.isArray(res.frequencies)) FREQUENCY_MASTER_LIST = res.frequencies.map(f => String(f.frequency_name || '').trim().toUpperCase()).filter(Boolean);
+                if (Array.isArray(res.durations)) DURATION_MASTER_LIST = res.durations.map(d => String(d.duration_name || '').trim().toUpperCase()).filter(Boolean);
+                if (Array.isArray(res.units)) UNIT_MASTER_LIST = res.units.map(u => String(u.unit_name || '').trim().toUpperCase()).filter(Boolean);
+
                 const dl = document.getElementById('medicineMasterList');
                 if (dl) {
                     dl.innerHTML = ACTIVE_MEDICINES_MASTER.map(m => `<option value="${escHtml(m.medicine_name)}"></option>`).join('');
                 }
-                Swal.fire({ icon: 'success', title: 'Medicines Refreshed', text: ACTIVE_MEDICINES_MASTER.length + ' active medicines loaded.', timer: 1200, showConfirmButton: false });
+                rebuildAddMedDropdowns();
+                renderMedicineTable();
+                Swal.fire({ icon: 'success', title: 'Masters Refreshed', text: ACTIVE_MEDICINES_MASTER.length + ' medicines, ' + FREQUENCY_MASTER_LIST.length + ' frequencies loaded.', timer: 1300, showConfirmButton: false });
             }
         })
         .catch(() => {})
@@ -823,6 +901,18 @@ function removeMedicine(index) {
     renderMedicineTable();
 }
 
+function updateDischargeMedField(index, field, value) {
+    if (!medicineList[index]) return;
+    medicineList[index][field] = String(value || '').trim().toUpperCase();
+    const jsonField = document.getElementById('prescription_items_json');
+    if (jsonField) jsonField.value = JSON.stringify(medicineList);
+    const row = document.querySelector(`#medTable tbody tr[data-med-idx="${index}"]`);
+    if (row) {
+        const mirror = row.querySelector(`[data-med-mirror="${field}"]`);
+        if (mirror) mirror.textContent = medicineList[index][field];
+    }
+}
+
 function renderMedicineTable() {
     let tbody = document.querySelector('#medTable tbody');
     let jsonField = document.getElementById('prescription_items_json');
@@ -837,11 +927,27 @@ function renderMedicineTable() {
 
     let html = '';
     medicineList.forEach((med, index) => {
-        html += `<tr>
+        const doseVal = String(med.dose || '').trim().toUpperCase();
+        const freqVal = String(med.freq || '').trim().toUpperCase();
+        const durVal  = String(med.duration || '').trim().toUpperCase();
+        html += `<tr data-med-idx="${index}">
             <td class="fw-bold align-middle">${escHtml(med.name || '')}</td>
-            <td class="align-middle">${escHtml(med.dose || '')}</td>
-            <td class="align-middle">${escHtml(med.freq || '')}</td>
-            <td class="align-middle">${escHtml(med.duration || '')}</td>
+            <td class="align-middle">
+                <input type="text" list="unitMasterList" class="form-control form-control-sm compact-input text-uppercase print-hide" value="${escHtml(doseVal)}" oninput="updateDischargeMedField(${index}, 'dose', this.value)" onchange="updateDischargeMedField(${index}, 'dose', this.value)">
+                <span class="print-only" data-med-mirror="dose">${escHtml(doseVal)}</span>
+            </td>
+            <td class="align-middle">
+                <select class="form-select form-select-sm compact-input text-uppercase print-hide" onchange="updateDischargeMedField(${index}, 'freq', this.value)">
+                    ${buildMasterSelectOptions(FREQUENCY_MASTER_LIST, freqVal, '-- SELECT --')}
+                </select>
+                <span class="print-only" data-med-mirror="freq">${escHtml(freqVal)}</span>
+            </td>
+            <td class="align-middle">
+                <select class="form-select form-select-sm compact-input text-uppercase print-hide" onchange="updateDischargeMedField(${index}, 'duration', this.value)">
+                    ${buildMasterSelectOptions(DURATION_MASTER_LIST, durVal, '-- SELECT --')}
+                </select>
+                <span class="print-only" data-med-mirror="duration">${escHtml(durVal)}</span>
+            </td>
             <td class="text-center print-hide"><button type="button" class="btn btn-sm btn-outline-danger py-0 px-2" onclick="removeMedicine(${index})"><i class="bi bi-trash"></i></button></td>
         </tr>`;
     });
