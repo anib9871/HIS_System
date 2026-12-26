@@ -256,22 +256,82 @@ function generateSecureUHID($tenant_pdo, $center_id, $fy_code) {
 $msg = ""; $err = "";
 
 // ============================================================
-// 2. AJAX: FIND REGISTERED PATIENT BY MOBILE
+// 2. AJAX: FIND REGISTERED PATIENT BY MOBILE, NAME OR UHID
 // ============================================================
-if (isset($_GET['lookup_patient_mobile'])) {
+if (isset($_GET['lookup_patient_mobile']) || isset($_GET['lookup_patient'])) {
     header('Content-Type: application/json; charset=utf-8');
-    $lookup_mobile = preg_replace('/\D+/', '', (string)($_GET['lookup_patient_mobile'] ?? ''));
-    if (strlen($lookup_mobile) !== 10) { echo json_encode(['success' => false, 'patients' => []]); exit; }
+    $rawQuery = trim((string)($_GET['lookup_patient'] ?? ($_GET['lookup_patient_mobile'] ?? '')));
+    $digits = preg_replace('/\D+/', '', $rawQuery);
+    $isMobileOnly = isset($_GET['lookup_patient_mobile']) && !isset($_GET['lookup_patient']);
+
+    if ($isMobileOnly && strlen($digits) !== 10) {
+        echo json_encode(['success' => false, 'patients' => []]);
+        exit;
+    }
+    if (!$isMobileOnly && mb_strlen($rawQuery) < 2) {
+        echo json_encode(['success' => false, 'patients' => []]);
+        exit;
+    }
+
     try {
-        $lookup_stmt = $tenant_pdo->prepare("SELECT patient_id, uhid, fullname, mobile, dob, age, gender FROM patient_master WHERE org_id = ? AND center_id = ? AND status = 1 AND (mobile = ? OR FIND_IN_SET(?, REPLACE(mobile, ' ', '')) > 0) ORDER BY patient_id DESC");
-        $lookup_stmt->execute([$org_id, $center_id, $lookup_mobile, $lookup_mobile]);
-        $patients = $lookup_stmt->fetchAll(PDO::FETCH_ASSOC);
+        if (strlen($digits) >= 10) {
+            $mob10 = substr($digits, -10);
+            $lookup_stmt = $tenant_pdo->prepare("
+                SELECT patient_id, uhid, fullname, mobile, dob, age, age_unit, gender, address
+                FROM patient_master
+                WHERE org_id = ? AND center_id = ? AND status = 1
+                  AND (mobile = ? OR FIND_IN_SET(?, REPLACE(mobile, ' ', '')) > 0 OR mobile LIKE ?)
+                ORDER BY patient_id DESC
+                LIMIT 15
+            ");
+            $lookup_stmt->execute([$org_id, $center_id, $mob10, $mob10, '%' . $mob10 . '%']);
+        } else {
+            $like = '%' . $rawQuery . '%';
+            $lookup_stmt = $tenant_pdo->prepare("
+                SELECT patient_id, uhid, fullname, mobile, dob, age, age_unit, gender, address
+                FROM patient_master
+                WHERE org_id = ? AND center_id = ? AND status = 1
+                  AND (fullname LIKE ? OR uhid LIKE ? OR mobile LIKE ?)
+                ORDER BY fullname ASC, patient_id DESC
+                LIMIT 15
+            ");
+            $lookup_stmt->execute([$org_id, $center_id, $like, $like, $like]);
+        }
+
+        $patients = $lookup_stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        $ipdHistStmt = null;
+        $opdHistStmt = null;
+        try {
+            $ipdHistStmt = $tenant_pdo->prepare("SELECT department_id, doctor_id, service_id, category_id, insurance_id FROM ipd_admissions WHERE patient_id = ? AND org_id = ? ORDER BY ipd_id DESC LIMIT 1");
+        } catch (Throwable $ignored) {}
+        try {
+            $opdHistStmt = $tenant_pdo->prepare("SELECT department_id, doctor_id, service_id, category_id, insurance_id FROM opd_visits WHERE patient_id = ? AND org_id = ? ORDER BY visit_id DESC LIMIT 1");
+        } catch (Throwable $ignored) {}
+
         foreach ($patients as &$p) {
+            if (($p['dob'] ?? '') === '0000-00-00') $p['dob'] = '';
             $calcAge = calculateAgeFromDob($p['dob'] ?? '');
             if ($calcAge !== null) $p['age'] = $calcAge;
+
+            $meta = [];
+            if ($ipdHistStmt) {
+                try { $ipdHistStmt->execute([(int)$p['patient_id'], $org_id]); $meta = $ipdHistStmt->fetch(PDO::FETCH_ASSOC) ?: []; } catch (Throwable $ignored) {}
+            }
+            if (empty($meta) && $opdHistStmt) {
+                try { $opdHistStmt->execute([(int)$p['patient_id'], $org_id]); $meta = $opdHistStmt->fetch(PDO::FETCH_ASSOC) ?: []; } catch (Throwable $ignored) {}
+            }
+            $p['department_id'] = !empty($meta['department_id']) ? (int)$meta['department_id'] : '';
+            $p['doctor_id']     = !empty($meta['doctor_id']) ? (int)$meta['doctor_id'] : '';
+            $p['service_id']    = !empty($meta['service_id']) ? (int)$meta['service_id'] : '';
+            $p['category_id']   = !empty($meta['category_id']) ? (int)$meta['category_id'] : '';
+            $p['insurance_id']  = !empty($meta['insurance_id']) ? (int)$meta['insurance_id'] : '';
         }
+        unset($p);
+
         echo json_encode(['success' => true, 'patients' => $patients]);
-    } catch (Exception $e) { echo json_encode(['success' => false, 'error' => $e->getMessage()]); }
+    } catch (Exception $e) {
+        echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+    }
     exit;
 }
 
@@ -346,7 +406,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['admit_patient'])) {
             audit_log_event($tenant_pdo, ['org_id'=>$org_id,'center_id'=>$center_id,'user_id'=>$created_by,'action_type'=>'INSERT','module_name'=>'IPD ADMISSION','table_name'=>'ipd_admissions','record_id'=>$newIpdId,'patient_id'=>$patient_id,'transaction_id'=>$ipd_no,'reason'=>'Patient admitted','changes'=>[['field_name'=>'ipd_no','old_value'=>null,'new_value'=>$ipd_no],['field_name'=>'admission_date','old_value'=>null,'new_value'=>$admission_date],['field_name'=>'bed_id','old_value'=>null,'new_value'=>$bed_id],['field_name'=>'advance_paid','old_value'=>null,'new_value'=>$advance_paid],['field_name'=>'status','old_value'=>null,'new_value'=>1]]]);
             $tenant_pdo->commit();
             if(function_exists('set_flash_msg')) set_flash_msg("Patient Admitted Successfully! IPD No: " . $ipd_no);
-            header("Location: ipd_admission.php"); exit;
+            header("Location: ipd_admission.php#nav-dashboard"); exit;
         } catch (Exception $e) { if ($tenant_pdo->inTransaction()) $tenant_pdo->rollBack(); $err = "Admission Error: " . $e->getMessage(); }
     }
 }
@@ -396,7 +456,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['update_full_admission
         if($admissionChanges) audit_log_event($tenant_pdo, ['org_id'=>$org_id,'center_id'=>$center_id,'user_id'=>$created_by,'action_type'=>'UPDATE','module_name'=>'IPD ADMISSION','table_name'=>'ipd_admissions','record_id'=>$edit_ipd_id,'patient_id'=>$edit_patient_id,'reason'=>trim((string)($_POST['audit_reason']??'Admission details edited')),'changes'=>$admissionChanges]);
         $tenant_pdo->commit();
         if(function_exists('set_flash_msg')) set_flash_msg("Admission Updated Successfully!");
-        header("Location: ipd_admission.php"); exit;
+        header("Location: ipd_admission.php#nav-dashboard"); exit;
     } catch (Exception $e) { if ($tenant_pdo->inTransaction()) $tenant_pdo->rollBack(); $err = "Update Error: " . $e->getMessage(); }
 }
 
@@ -750,9 +810,14 @@ input[type="number"], input[type="date"], input[type="datetime-local"], input[in
                                         <?php endforeach; ?>
                                     </div>
                                 </div>
-                                <div style="flex: 1 1 17%; min-width: 150px;">
+                                <div style="flex: 1 1 18%; min-width: 170px;">
                                     <label class="form-label small fw-semibold mb-1">Patient Full Name *</label>
-                                    <input type="text" name="fullname" class="form-control form-control-sm text-capitalize" value="<?= $is_edit ? htmlspecialchars($edit_adm['fullname']) : '' ?>" placeholder="Patient Name" required>
+                                    <div class="input-group input-group-sm">
+                                        <input type="text" name="fullname" id="fullname_input" class="form-control form-control-sm text-capitalize" value="<?= $is_edit ? htmlspecialchars($edit_adm['fullname']) : '' ?>" placeholder="Search by Name or Type" required <?= !$is_edit ? 'oninput="lookupPatientByName(this.value)"' : '' ?>>
+                                        <?php if (!$is_edit): ?>
+                                            <button type="button" class="btn btn-outline-primary" onclick="lookupPatientByName(document.getElementById('fullname_input').value, true)" title="Search Patient Master"><i class="bi bi-search"></i></button>
+                                        <?php endif; ?>
+                                    </div>
                                 </div>
                                 <div style="flex: 1 1 14%; min-width: 130px;">
                                     <label class="form-label small fw-semibold text-secondary mb-1">UHID</label>
@@ -1447,52 +1512,172 @@ function updateMobCount(input, index) {
 
 let patientLookupTimer = null; let patientLookupCache = {};
 function escapePatientHtml(value) { return String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' }[c])); }
-function clearPatientSelection() {
-    document.getElementById('existing_patient_id').value = ''; document.getElementById('patient_uhid').value = ''; document.getElementById('patient_uhid').className = 'form-control form-control-sm bg-light font-monospace text-muted'; document.querySelector('input[name="fullname"]').value = ''; document.getElementById('dob').value = ''; document.getElementById('dob_display').value = ''; document.getElementById('age').value = ''; document.getElementById('gender').value = '';
+function clearPatientSelection(preserveName = false) {
+    document.getElementById('existing_patient_id').value = '';
+    document.getElementById('patient_uhid').value = '';
+    document.getElementById('patient_uhid').className = 'form-control form-control-sm bg-light font-monospace text-muted';
+    if (!preserveName) document.querySelector('input[name="fullname"]').value = '';
+    document.getElementById('dob').value = '';
+    document.getElementById('dob_display').value = '';
+    document.getElementById('dob_picker').value = '';
+    document.getElementById('age').value = '';
+    document.getElementById('gender').value = '';
 }
 function fillExistingPatient(patient) {
-    document.getElementById('existing_patient_id').value = patient.patient_id || ''; let uhidEl = document.getElementById('patient_uhid'); uhidEl.value = patient.uhid || ''; uhidEl.className = 'form-control form-control-sm bg-light font-monospace text-success fw-bold';
-    document.querySelector('input[name="fullname"]').value = patient.fullname || ''; document.getElementById('dob').value = patient.dob || ''; document.getElementById('dob_display').value = patient.dob ? formatDisplayDateDMY(patient.dob) : ''; calculateAgeFromDobUI();
-    let g = String(patient.gender || '').trim().toLowerCase(); document.getElementById('gender').value = g === 'male' ? 'Male' : (g === 'female' ? 'Female' : (g ? 'Other' : ''));
+    document.getElementById('existing_patient_id').value = patient.patient_id || '';
+    let uhidEl = document.getElementById('patient_uhid');
+    uhidEl.value = patient.uhid || '';
+    uhidEl.className = 'form-control form-control-sm bg-light font-monospace text-success fw-bold';
+    document.querySelector('input[name="fullname"]').value = (patient.fullname || '').toUpperCase();
+
+    // Fill DOB and Age cleanly (fallback to approximate DOB if only age is stored in Patient Master)
+    let rawDob = (patient.dob && patient.dob !== '0000-00-00') ? String(patient.dob).trim() : '';
+    let rawAge = (patient.age !== undefined && patient.age !== null && String(patient.age).trim() !== '') ? parseInt(patient.age, 10) : NaN;
+    if (rawDob) {
+        document.getElementById('dob').value = rawDob;
+        document.getElementById('dob_picker').value = rawDob;
+        document.getElementById('dob_display').value = formatDisplayDateDMY(rawDob);
+        calculateAgeFromDobUI();
+    } else if (!Number.isNaN(rawAge) && rawAge >= 0 && rawAge <= 150) {
+        const visitIso = document.getElementById('visit_date')?.value || '';
+        const base = visitIso ? new Date(visitIso + 'T00:00:00') : new Date();
+        const approxDob = new Date(base.getFullYear() - rawAge, base.getMonth(), base.getDate());
+        const iso = [approxDob.getFullYear(), String(approxDob.getMonth() + 1).padStart(2, '0'), String(approxDob.getDate()).padStart(2, '0')].join('-');
+        document.getElementById('age').value = String(rawAge);
+        document.getElementById('dob').value = iso;
+        document.getElementById('dob_picker').value = iso;
+        document.getElementById('dob_display').value = formatDisplayDateDMY(iso);
+    } else {
+        document.getElementById('dob').value = '';
+        document.getElementById('dob_picker').value = '';
+        document.getElementById('dob_display').value = '';
+        document.getElementById('age').value = '';
+    }
+
+    let g = String(patient.gender || '').trim().toLowerCase();
+    document.getElementById('gender').value = g === 'male' ? 'Male' : (g === 'female' ? 'Female' : (g ? 'Other' : ''));
+
+    // Fill primary + alternate mobile numbers
     if (patient.mobile) {
-        const mobiles = String(patient.mobile).split(',').map(v => v.trim()).filter(Boolean); const rows = document.querySelectorAll('#mobile_wrapper .mob-row');
-        if (rows.length && mobiles.length) { rows[0].querySelector('.mob-input').value = mobiles[0]; updateMobCount(rows[0].querySelector('.mob-input'), 0); }
+        const mobiles = String(patient.mobile).split(',').map(v => v.replace(/\D/g, '').slice(-10)).filter(Boolean);
+        const wrap = document.getElementById('mobile_wrapper');
+        if (wrap && mobiles.length) {
+            wrap.querySelectorAll('.mob-row').forEach((row, idx) => { if (idx > 0) row.remove(); });
+            const primaryInput = document.getElementById('primary_mobile');
+            if (primaryInput) {
+                primaryInput.value = mobiles[0];
+                updateMobCount(primaryInput, 0);
+            }
+            for (let mIdx = 1; mIdx < mobiles.length; mIdx++) {
+                addMobileField();
+                const allInputs = wrap.querySelectorAll('.mob-input');
+                const lastInp = allInputs[allInputs.length - 1];
+                if (lastInp) {
+                    lastInp.value = mobiles[mIdx];
+                    updateMobCount(lastInp, mobIndexCounter);
+                }
+            }
+        }
+    }
+
+    // Fill latest clinical / category / insurance defaults if recorded
+    if (patient.department_id) {
+        const deptEl = document.getElementById('department_id');
+        if (deptEl) {
+            deptEl.value = String(patient.department_id);
+            filterDoctors();
+        }
+    }
+    if (patient.doctor_id) {
+        const docEl = document.getElementById('doctor_id');
+        if (docEl) docEl.value = String(patient.doctor_id);
+    }
+    if (patient.service_id) {
+        const srvEl = document.getElementById('service_id');
+        if (srvEl) srvEl.value = String(patient.service_id);
+    }
+    if (patient.category_id) {
+        const catEl = document.getElementById('category_id');
+        if (catEl) {
+            catEl.value = String(patient.category_id);
+            catEl.dispatchEvent(new Event('change'));
+        }
+    }
+    if (patient.insurance_id) {
+        const insEl = document.getElementById('insurance_id');
+        if (insEl) insEl.value = String(patient.insurance_id);
     }
 }
-function renderPatientLookupResults(patients) {
-    patientLookupCache = {}; patients.forEach(p => patientLookupCache[String(p.patient_id)] = p);
-    if (!patients.length) { clearPatientSelection(); return; } if (patients.length === 1) { fillExistingPatient(patients[0]); return; }
+function renderPatientLookupResults(patients, fromNameSearch = false) {
+    patientLookupCache = {};
+    patients.forEach(p => patientLookupCache[String(p.patient_id)] = p);
+    if (!patients.length) {
+        if (fromNameSearch) {
+            document.getElementById('existing_patient_id').value = '';
+        } else {
+            clearPatientSelection(true);
+        }
+        return;
+    }
+    if (patients.length === 1 && !fromNameSearch) {
+        fillExistingPatient(patients[0]);
+        return;
+    }
     const list = document.getElementById('patientSelectionList');
     if (list) {
-        list.innerHTML = patients.map(p => `<button type="button" class="patient-popup-item" data-patient-id="${escapePatientHtml(p.patient_id)}"><div class="name">${escapePatientHtml(p.fullname)}</div><div class="meta">${escapePatientHtml(p.gender || '')} ${p.age ? ' • ' + escapePatientHtml(p.age) + ' YRS' : ''}</div><div class="uhid">UHID: ${escapePatientHtml(p.uhid || '')}</div></button>`).join('');
-        list.querySelectorAll('.patient-popup-item').forEach(btn => { btn.addEventListener('click', function() { fillExistingPatient(patientLookupCache[this.dataset.patientId]); bootstrap.Modal.getInstance(document.getElementById('patientSelectionModal')).hide(); }); });
+        list.innerHTML = patients.map(p => `<button type="button" class="patient-popup-item" data-patient-id="${escapePatientHtml(p.patient_id)}"><div class="name">${escapePatientHtml(p.fullname)}</div><div class="meta">${escapePatientHtml(p.mobile || '')} ${p.gender ? ' • ' + escapePatientHtml(p.gender) : ''} ${p.age !== '' && p.age !== null ? ' • ' + escapePatientHtml(p.age) + ' YRS' : ''}</div><div class="uhid">UHID: ${escapePatientHtml(p.uhid || '')}</div></button>`).join('');
+        list.querySelectorAll('.patient-popup-item').forEach(btn => {
+            btn.addEventListener('click', function() {
+                fillExistingPatient(patientLookupCache[this.dataset.patientId]);
+                bootstrap.Modal.getInstance(document.getElementById('patientSelectionModal')).hide();
+            });
+        });
     }
     bootstrap.Modal.getOrCreateInstance(document.getElementById('patientSelectionModal')).show();
 }
 
 function lookupPatientByMobile(mobile) {
-    clearTimeout(patientLookupTimer); mobile = String(mobile || '').replace(/\D/g, ''); if (mobile.length !== 10) { document.getElementById('existing_patient_id').value = ''; return; }
-    patientLookupTimer = setTimeout(function() { fetch('ipd_admission.php?lookup_patient_mobile=' + encodeURIComponent(mobile), { headers: { 'X-Requested-With': 'XMLHttpRequest' } }).then(res => res.json()).then(data => { if(data.success) renderPatientLookupResults(data.patients || []); }).catch(err => console.error(err)); }, 300);
+    clearTimeout(patientLookupTimer);
+    mobile = String(mobile || '').replace(/\D/g, '');
+    if (mobile.length !== 10) { document.getElementById('existing_patient_id').value = ''; return; }
+    patientLookupTimer = setTimeout(function() {
+        fetch('ipd_admission.php?lookup_patient_mobile=' + encodeURIComponent(mobile), { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+            .then(res => res.json())
+            .then(data => { if (data.success) renderPatientLookupResults(data.patients || [], false); })
+            .catch(err => console.error(err));
+    }, 300);
 }
 
-// Preserve tabs on reload
+function lookupPatientByName(query, immediate = false) {
+    clearTimeout(patientLookupTimer);
+    query = String(query || '').trim();
+    const minLen = immediate ? 2 : 3;
+    if (query.length < minLen) return;
+    const delay = immediate ? 0 : 450;
+    patientLookupTimer = setTimeout(function() {
+        fetch('ipd_admission.php?lookup_patient=' + encodeURIComponent(query), { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+            .then(res => res.json())
+            .then(data => {
+                if (data.success && (data.patients || []).length > 0) {
+                    renderPatientLookupResults(data.patients || [], true);
+                } else if (immediate) {
+                    Swal.fire({ icon: 'info', title: 'No Match', text: 'No registered patient found matching "' + query + '".', timer: 1600, showConfirmButton: false });
+                }
+            })
+            .catch(err => console.error(err));
+    }, delay);
+}
+
+// Always land on Live Bed Dashboard after admission save unless editing an admission
 document.addEventListener("DOMContentLoaded", function() {
-    let hash = window.location.hash; 
-    if (hash) { 
-        let triggerEl = document.querySelector(`button[data-bs-target="${hash}"]`); 
-        if (triggerEl) {
-            setTimeout(function() { triggerEl.click(); }, 50);
+    const isEditMode = <?= $is_edit ? 'true' : 'false' ?>;
+    if (!isEditMode) {
+        let dashTrigger = document.querySelector('button[data-bs-target="#nav-dashboard"]');
+        if (dashTrigger) bootstrap.Tab.getOrCreateInstance(dashTrigger).show();
+        if (window.location.hash && window.location.hash !== '#nav-dashboard') {
+            history.replaceState(null, '', window.location.pathname + window.location.search + '#nav-dashboard');
         }
     }
-    
-    let tabButtons = document.querySelectorAll('button[data-bs-toggle="pill"]');
-    tabButtons.forEach(btn => {
-        btn.addEventListener('shown.bs.tab', function(e) {
-            if(e.target && e.target.getAttribute('data-bs-target')) {
-                window.location.hash = e.target.getAttribute('data-bs-target');
-            }
-        });
-    });
 });
 
 document.addEventListener('DOMContentLoaded', function () {
