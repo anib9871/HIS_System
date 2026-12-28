@@ -5,12 +5,14 @@ require_once __DIR__ . '/../config/tenant_db.php';
 require_once __DIR__ . '/../config/alerts.php';
 require_once __DIR__ . '/../config/audit_helper.php';
 require_once __DIR__ . '/../config/discharge_template_helper.php';
+require_once __DIR__ . '/../config/ipd_billing_helper.php';
 
 if (session_status() === PHP_SESSION_NONE) session_start();
 date_default_timezone_set('Asia/Kolkata');
 
 try {
     his_ensure_discharge_template_schema($tenant_pdo);
+    his_ensure_ipd_financial_schema($tenant_pdo);
 } catch (Throwable $e) {}
 
 $org_id = (int)($_SESSION['org_id'] ?? 1);
@@ -250,14 +252,19 @@ if ($selected_ipd_id > 0) {
             }
         }
 
-        // Fetch Billing Data
-        $advance_paid = (float)$selected['advance_paid'];
-        $bStmt = $tenant_pdo->prepare("SELECT COALESCE(SUM(amount), 0) FROM ipd_billing_services WHERE ipd_id = ? AND org_id = ?");
-        $bStmt->execute([$selected_ipd_id, $org_id]);
-        $total_charges = (float)$bStmt->fetchColumn();
-        $balance_due = $total_charges - $advance_paid;
+        // Fetch Billing Data (synced with normalized IPD Billing & Payment Ledger)
+        $finSummary = his_get_ipd_financial_summary($tenant_pdo, $org_id, $center_id, $selected_ipd_id);
+        $total_charges     = $finSummary['gross_charges'];
+        $discount_amount   = $finSummary['discount_amount'];
+        $advance_paid      = $finSummary['net_paid'];
+        $tpa_preauth       = $finSummary['tpa_preauth'];
+        $balance_due       = $finSummary['balance_payable'];
+        $refundable_amount = $finSummary['refundable_amount'];
+        $charge_head_totals = his_get_ipd_charge_head_totals($tenant_pdo, $org_id, $center_id, $selected_ipd_id);
     }
 }
+
+$charge_head_totals = $charge_head_totals ?? [];
 
 require_once __DIR__ . '/layout_header.php';
 ?>
@@ -664,20 +671,47 @@ input[type="date"], textarea { text-transform: none; }
                         <!-- BILLING SUMMARY SECTION -->
                         <div class="mt-4 border rounded p-3 bg-light print-bill-container" id="secWrap_billing_summary">
                             <h6 class="fw-bold text-dark small mb-2"><i class="bi bi-receipt text-primary me-2"></i>BILLING SUMMARY</h6>
-                            <div class="row g-3">
-                                <div class="col-md-4 col-4 text-center">
-                                    <div class="fw-bold text-muted" style="font-size: 10px;">TOTAL CHARGES</div>
+                            <div class="row g-2">
+                                <div class="col text-center">
+                                    <div class="fw-bold text-muted" style="font-size: 10px;">GROSS CHARGES</div>
                                     <div class="fs-6 fw-bold text-dark mt-1">₹<?= number_format($total_charges, 2) ?></div>
                                 </div>
-                                <div class="col-md-4 col-4 text-center border-start border-end">
-                                    <div class="fw-bold text-muted" style="font-size: 10px;">ADVANCE PAID</div>
+                                <?php if (!empty($discount_amount) && $discount_amount > 0): ?>
+                                <div class="col text-center border-start">
+                                    <div class="fw-bold text-muted" style="font-size: 10px;">DISCOUNT</div>
+                                    <div class="fs-6 fw-bold text-warning mt-1">-₹<?= number_format($discount_amount, 2) ?></div>
+                                </div>
+                                <?php endif; ?>
+                                <?php if (!empty($tpa_preauth) && $tpa_preauth > 0): ?>
+                                <div class="col text-center border-start">
+                                    <div class="fw-bold text-muted" style="font-size: 10px;">TPA PRE-AUTH</div>
+                                    <div class="fs-6 fw-bold text-info mt-1">-₹<?= number_format($tpa_preauth, 2) ?></div>
+                                </div>
+                                <?php endif; ?>
+                                <div class="col text-center border-start border-end">
+                                    <div class="fw-bold text-muted" style="font-size: 10px;">NET PAID (ADV + PAYMENTS)</div>
                                     <div class="fs-6 fw-bold text-success mt-1">₹<?= number_format($advance_paid, 2) ?></div>
                                 </div>
-                                <div class="col-md-4 col-4 text-center">
-                                    <div class="fw-bold text-muted" style="font-size: 10px;">BALANCE DUE</div>
-                                    <div class="fs-6 fw-bold <?= $balance_due > 0 ? 'text-danger' : 'text-success' ?> mt-1">₹<?= number_format($balance_due, 2) ?></div>
+                                <div class="col text-center">
+                                    <?php if (!empty($refundable_amount) && $refundable_amount > 0): ?>
+                                        <div class="fw-bold text-muted" style="font-size: 10px;">REFUNDABLE</div>
+                                        <div class="fs-6 fw-bold text-success mt-1">₹<?= number_format($refundable_amount, 2) ?></div>
+                                    <?php else: ?>
+                                        <div class="fw-bold text-muted" style="font-size: 10px;">BALANCE DUE</div>
+                                        <div class="fs-6 fw-bold <?= $balance_due > 0 ? 'text-danger' : 'text-success' ?> mt-1">₹<?= number_format($balance_due, 2) ?></div>
+                                    <?php endif; ?>
                                 </div>
                             </div>
+                            <?php if (!empty($charge_head_totals)): ?>
+                            <div class="mt-2 pt-2 border-top d-flex flex-wrap gap-2">
+                                <span class="text-muted fw-bold align-self-center" style="font-size:10px;">CHARGES BREAKDOWN:</span>
+                                <?php foreach ($charge_head_totals as $ht): ?>
+                                    <span class="badge bg-white text-dark border" style="font-size:10px;">
+                                        <?= htmlspecialchars($ht['label']) ?>: ₹<?= number_format((float)$ht['total_amount'], 2) ?>
+                                    </span>
+                                <?php endforeach; ?>
+                            </div>
+                            <?php endif; ?>
                         </div>
                         
                         <!-- TEMPLATE FOOTER / EMERGENCY NOTE -->
