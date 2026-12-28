@@ -183,8 +183,12 @@ if (!function_exists('his_ensure_ipd_financial_schema')) {
                 tariff_id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
                 org_id INT NOT NULL DEFAULT 1,
                 center_id INT NOT NULL DEFAULT 1,
-                charge_id INT NOT NULL,
+                charge_id INT NULL DEFAULT NULL,
+                service_id INT NULL DEFAULT NULL,
+                charge_head VARCHAR(30) NOT NULL DEFAULT 'MANUAL',
+                unit_label VARCHAR(40) NOT NULL DEFAULT 'day',
                 room_category_id INT NULL DEFAULT NULL,
+                room_id INT NULL DEFAULT NULL,
                 category_id INT NULL DEFAULT NULL,
                 insurance_id INT NULL DEFAULT NULL,
                 rate DECIMAL(10,2) NOT NULL DEFAULT 0.00,
@@ -193,10 +197,44 @@ if (!function_exists('his_ensure_ipd_financial_schema')) {
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
                 KEY idx_ipd_ctm_lookup (org_id, center_id, charge_id, status),
-                KEY idx_ipd_ctm_scope (room_category_id, category_id, insurance_id),
-                CONSTRAINT fk_ipd_ctm_charge FOREIGN KEY (charge_id) REFERENCES ipd_charge_master (charge_id) ON DELETE CASCADE
+                KEY idx_ipd_ctm_service (org_id, center_id, service_id, status),
+                KEY idx_ipd_ctm_scope (room_category_id, room_id, category_id, insurance_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         ");
+
+        // Upgrade existing ipd_charge_tariff_master if created with older schema
+        $ctmCols = $pdo->query("
+            SELECT COLUMN_NAME
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'ipd_charge_tariff_master'
+        ")->fetchAll(PDO::FETCH_COLUMN) ?: [];
+
+        if (!in_array('service_id', $ctmCols, true)) {
+            $pdo->exec("ALTER TABLE ipd_charge_tariff_master ADD COLUMN service_id INT NULL DEFAULT NULL AFTER charge_id");
+        }
+        if (!in_array('charge_head', $ctmCols, true)) {
+            $pdo->exec("ALTER TABLE ipd_charge_tariff_master ADD COLUMN charge_head VARCHAR(30) NOT NULL DEFAULT 'MANUAL' AFTER service_id");
+        }
+        if (!in_array('unit_label', $ctmCols, true)) {
+            $pdo->exec("ALTER TABLE ipd_charge_tariff_master ADD COLUMN unit_label VARCHAR(40) NOT NULL DEFAULT 'day' AFTER charge_head");
+        }
+        if (!in_array('room_id', $ctmCols, true)) {
+            $pdo->exec("ALTER TABLE ipd_charge_tariff_master ADD COLUMN room_id INT NULL DEFAULT NULL AFTER room_category_id");
+        }
+        try {
+            $fkCheck = $pdo->query("
+                SELECT CONSTRAINT_NAME
+                FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS
+                WHERE TABLE_SCHEMA = DATABASE()
+                  AND TABLE_NAME = 'ipd_charge_tariff_master'
+                  AND CONSTRAINT_NAME = 'fk_ipd_ctm_charge'
+            ")->fetchColumn();
+            if ($fkCheck) {
+                $pdo->exec("ALTER TABLE ipd_charge_tariff_master DROP FOREIGN KEY fk_ipd_ctm_charge");
+            }
+            $pdo->exec("ALTER TABLE ipd_charge_tariff_master MODIFY COLUMN charge_id INT NULL DEFAULT NULL");
+        } catch (Throwable $ignored) {}
+        his_ensure_index($pdo, 'ipd_charge_tariff_master', 'idx_ipd_ctm_service', 'ALTER TABLE ipd_charge_tariff_master ADD INDEX idx_ipd_ctm_service (org_id, center_id, service_id, status)');
 
         // Normalize ipd_billing_services columns & indexes
         $svcCols = $pdo->query("
@@ -1004,6 +1042,81 @@ if (!function_exists('his_resolve_ipd_charge_rate')) {
     }
 }
 
+if (!function_exists('his_resolve_ipd_service_rate')) {
+    function his_resolve_ipd_service_rate(
+        PDO $pdo,
+        int $orgId,
+        int $centerId,
+        int $serviceId,
+        int $roomCategoryId = 0,
+        int $categoryId = 0,
+        int $insuranceId = 0,
+        int $roomId = 0
+    ): ?array {
+        $sSt = $pdo->prepare("
+            SELECT id, service_name
+            FROM master_doctor_services
+            WHERE id = ? AND org_id = ? AND status = 1
+            LIMIT 1
+        ");
+        $sSt->execute([$serviceId, $orgId]);
+        $srv = $sSt->fetch(PDO::FETCH_ASSOC);
+        if (!$srv) {
+            return null;
+        }
+
+        $tSt = $pdo->prepare("
+            SELECT rate, charge_head, unit_label, room_category_id, room_id, category_id, insurance_id
+            FROM ipd_charge_tariff_master
+            WHERE org_id = ? AND (center_id = ? OR center_id = 0) AND service_id = ? AND status = 1
+              AND (room_id IS NULL OR room_id = 0 OR room_id = ?)
+              AND (room_category_id IS NULL OR room_category_id = 0 OR room_category_id = ?)
+              AND (category_id IS NULL OR category_id = 0 OR category_id = ?)
+              AND (insurance_id IS NULL OR insurance_id = 0 OR insurance_id = ?)
+            ORDER BY
+                ((CASE WHEN room_id IS NOT NULL AND room_id = ? THEN 8 ELSE 0 END)
+               + (CASE WHEN room_category_id IS NOT NULL AND room_category_id = ? THEN 4 ELSE 0 END)
+               + (CASE WHEN category_id IS NOT NULL AND category_id = ? THEN 2 ELSE 0 END)
+               + (CASE WHEN insurance_id IS NOT NULL AND insurance_id = ? THEN 1 ELSE 0 END)) DESC,
+                tariff_id DESC
+            LIMIT 1
+        ");
+        $tSt->execute([
+            $orgId, $centerId, $serviceId,
+            $roomId, $roomCategoryId, $categoryId, $insuranceId,
+            $roomId, $roomCategoryId, $categoryId, $insuranceId,
+        ]);
+        $tariff = $tSt->fetch(PDO::FETCH_ASSOC);
+
+        $uName = strtoupper((string)$srv['service_name']);
+        $inferredHead = 'MANUAL';
+        if (strpos($uName, 'ROOM') !== false || strpos($uName, 'BED') !== false || strpos($uName, 'WARD') !== false) {
+            $inferredHead = 'ROOM';
+        } elseif (strpos($uName, 'NURS') !== false) {
+            $inferredHead = 'NURSING';
+        } elseif (strpos($uName, 'O2') !== false || strpos($uName, 'OXYGEN') !== false) {
+            $inferredHead = 'OXYGEN';
+        } elseif (strpos($uName, 'MONITOR') !== false || strpos($uName, 'VENTILATOR') !== false) {
+            $inferredHead = 'MONITOR';
+        } elseif (strpos($uName, 'CONSUM') !== false || strpos($uName, 'DRESS') !== false) {
+            $inferredHead = 'CONSUMABLES';
+        } elseif (strpos($uName, 'ICU') !== false || strpos($uName, 'VISIT') !== false || strpos($uName, 'CONSULT') !== false || strpos($uName, 'IPD') !== false) {
+            $inferredHead = 'DOCTOR';
+        }
+
+        return [
+            'charge_id' => 0,
+            'service_id' => (int)$srv['id'],
+            'charge_head' => $tariff ? (string)($tariff['charge_head'] ?: $inferredHead) : $inferredHead,
+            'charge_name' => (string)$srv['service_name'],
+            'unit_label' => $tariff ? (string)($tariff['unit_label'] ?: 'day') : 'day',
+            'rate' => $tariff ? round((float)$tariff['rate'], 2) : 0.0,
+            'has_tariff' => (bool)$tariff,
+            'source' => $tariff ? 'IPD Tariff Master' : 'Service Catalog',
+        ];
+    }
+}
+
 if (!function_exists('his_fetch_patient_ipd_charges_catalog')) {
     function his_fetch_patient_ipd_charges_catalog(
         PDO $pdo,
@@ -1011,26 +1124,28 @@ if (!function_exists('his_fetch_patient_ipd_charges_catalog')) {
         int $centerId,
         int $roomCategoryId = 0,
         int $categoryId = 0,
-        int $insuranceId = 0
+        int $insuranceId = 0,
+        int $roomId = 0
     ): array {
-        $st = $pdo->prepare("
-            SELECT charge_id, charge_head, charge_name, unit_label, default_rate
-            FROM ipd_charge_master
-            WHERE org_id = ? AND (center_id = ? OR center_id = 0) AND status = 1
-            ORDER BY charge_head ASC, charge_name ASC
-        ");
-        $st->execute([$orgId, $centerId]);
-        $rows = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
         $out = [];
-        foreach ($rows as $r) {
-            $res = his_resolve_ipd_charge_rate(
+        // 1. Primary source: Services Master (master_doctor_services) + IPD Tariff Master rates
+        $st = $pdo->prepare("
+            SELECT id, service_name
+            FROM master_doctor_services
+            WHERE org_id = ? AND status = 1
+            ORDER BY service_name ASC
+        ");
+        $st->execute([$orgId]);
+        foreach ($st->fetchAll(PDO::FETCH_ASSOC) ?: [] as $srv) {
+            $res = his_resolve_ipd_service_rate(
                 $pdo,
                 $orgId,
                 $centerId,
-                (int)$r['charge_id'],
+                (int)$srv['id'],
                 $roomCategoryId,
                 $categoryId,
-                $insuranceId
+                $insuranceId,
+                $roomId
             );
             if ($res) {
                 $out[] = $res;
