@@ -29,7 +29,6 @@ $ipd_pages = [
     'ipd_doctor_desk.php',
     'ipd_nurse_station.php',
     'ipd_billing.php',
-    'billing_template_master.php',
     'ipd_discharge_summary.php',
     'discharge_template_master.php',
     'audit_logs.php'
@@ -69,7 +68,8 @@ $general_master_pages = [
     'master_payment_modes.php',
     'master_insurance_categories.php', 
     'master_doctor_services.php',
-    'master_doctor_tariff.php'
+    'master_doctor_tariff.php',
+    'master_ipd_tariff.php'
 ];
 
 // Prescription Masters Check
@@ -165,11 +165,11 @@ $master_keys = array_merge([
     'masters_centers', 'masters_users', 'masters_roles', 'masters_patients', 'masters_doctors', 'masters_departments', // ADDED 'masters_patients'
     'masters_qualifications', 'masters_specializations', 'masters_days',
     'masters_payment_modes', 'masters_insurance_categories', 'masters_doctor_services',
-    'masters_doctor_tariff'
+    'masters_doctor_tariff', 'masters_ipd_tariff'
 ], $rx_keys, $fac_keys);
 
 $opd_keys = ['opd_appt', 'opd_reg', 'opd_queue', 'opd_doctor', 'opd_visit_list', 'opd_collection'];
-$ipd_keys = ['ipd_adm', 'ipd_doc', 'ipd_nurse', 'ipd_bill', 'ipd_bill_templates', 'ipd_discharge', 'ipd_discharge_templates']; // NEW IPD KEYS
+$ipd_keys = ['ipd_adm', 'ipd_doc', 'ipd_nurse', 'ipd_bill', 'ipd_discharge', 'ipd_discharge_templates']; // NEW IPD KEYS
 $radiology_keys = ['radiology'];
 ?>
 <!DOCTYPE html>
@@ -795,6 +795,14 @@ $radiology_keys = ['radiology'];
                     </li>
                     <?php endif; ?>
 
+                    <?php if (has_any_access(['masters_ipd_tariff', 'ipd_bill'], $is_full_admin, $user_menus)): ?>
+                    <li>
+                        <a href="master_ipd_tariff.php" class="<?= ($current_page == 'master_ipd_tariff.php') ? 'active-child' : '' ?>">
+                            <i class="bi bi-hospital-fill"></i> IPD Charge &amp; Tariff Master
+                        </a>
+                    </li>
+                    <?php endif; ?>
+
                     <!-- Prescription Masters Submenu -->
                     <?php if (has_any_access($rx_keys, $is_full_admin, $user_menus)): ?>
                     <li>
@@ -1026,9 +1034,6 @@ $radiology_keys = ['radiology'];
 
                     <?php if (has_access('ipd_bill', $is_full_admin, $user_menus)): ?>
                     <li><a href="ipd_billing.php" class="<?= ($current_page == 'ipd_billing.php') ? 'active-child' : '' ?>"><i class="bi bi-receipt"></i> IPD Billing</a></li>
-                    <?php endif; ?>
-                    <?php if (has_any_access(['ipd_bill_templates', 'ipd_bill'], $is_full_admin, $user_menus)): ?>
-                    <li><a href="billing_template_master.php" class="<?= ($current_page == 'billing_template_master.php') ? 'active-child' : '' ?>"><i class="bi bi-receipt-cutoff"></i> Billing Templates</a></li>
                     <?php endif; ?>
                     
                     <?php if (has_access('ipd_discharge', $is_full_admin, $user_menus)): ?>
