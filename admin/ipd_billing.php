@@ -4,7 +4,7 @@ $page_title = "IPD Billing & Discharge";
 require_once __DIR__ . '/../config/tenant_db.php';
 require_once __DIR__ . '/../config/alerts.php';
 require_once __DIR__ . '/../config/audit_helper.php';
-require_once __DIR__ . '/../config/billing_template_helper.php';
+require_once __DIR__ . '/../config/ipd_billing_helper.php';
 
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
@@ -18,26 +18,144 @@ $selected_ipd_id = (int)($_GET['ipd_id'] ?? 0);
 $err = '';
 $success = '';
 
-/* Bill-level discount & billing template/TPA schema (safe, repeatable migration). */
+/* Normalized billing, payment ledger, discount & template schema setup */
 try {
-    $tenant_pdo->exec("CREATE TABLE IF NOT EXISTS ipd_billing_discounts (
-        id INT AUTO_INCREMENT PRIMARY KEY,
-        org_id INT NOT NULL,
-        center_id INT NOT NULL,
-        ipd_id INT NOT NULL,
-        discount_type VARCHAR(20) NOT NULL DEFAULT 'fixed',
-        discount_value DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-        discount_amount DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-        reason VARCHAR(255) NULL,
-        created_by INT NULL,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-        UNIQUE KEY uq_ipd_bill_discount (org_id, center_id, ipd_id)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
-
-    his_ensure_billing_template_schema($tenant_pdo);
+    his_ensure_ipd_financial_schema($tenant_pdo);
+    his_migrate_legacy_ipd_advances($tenant_pdo, $org_id, $center_id);
 } catch (Throwable $e) {
     $err = 'Billing schema setup failed: ' . $e->getMessage();
+}
+
+/* ==========================================================
+   PRINT SINGLE IPD PAYMENT / REFUND RECEIPT
+   ========================================================== */
+if (isset($_GET['action']) && $_GET['action'] === 'print_receipt' && isset($_GET['payment_id'])) {
+    $printPayId = (int)$_GET['payment_id'];
+    $recStmt = $tenant_pdo->prepare("
+        SELECT p.*, a.ipd_no, a.admission_date, pt.fullname, pt.uhid, pt.mobile, pt.age, pt.gender,
+               bd.bed_no, r.room_no, d.full_name AS doctor_name, u.fullname AS collector_name,
+               bm.bill_no
+        FROM ipd_payments p
+        JOIN ipd_admissions a ON a.ipd_id = p.ipd_id
+        JOIN patient_master pt ON pt.patient_id = a.patient_id
+        LEFT JOIN master_beds bd ON bd.id = a.bed_id
+        LEFT JOIN master_rooms r ON r.id = bd.room_id
+        LEFT JOIN master_doctors d ON d.id = a.doctor_id
+        LEFT JOIN tenant_users u ON u.user_id = p.created_by
+        LEFT JOIN ipd_billing_meta bm ON bm.ipd_id = p.ipd_id AND bm.org_id = p.org_id AND bm.center_id = p.center_id
+        WHERE p.payment_id = ? AND p.org_id = ? AND p.center_id = ?
+        LIMIT 1
+    ");
+    $recStmt->execute([$printPayId, $org_id, $center_id]);
+    $rec = $recStmt->fetch(PDO::FETCH_ASSOC);
+    if (!$rec) {
+        die('Receipt not found.');
+    }
+    $detStmt = $tenant_pdo->prepare("
+        SELECT pd.*, COALESCE(m.mode_name, 'Cash') AS mode_name
+        FROM ipd_payment_details pd
+        LEFT JOIN master_payment_modes m ON m.id = pd.payment_mode_id
+        WHERE pd.payment_id = ?
+        ORDER BY pd.detail_id ASC
+    ");
+    $detStmt->execute([$printPayId]);
+    $recDetails = $detStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $hospitalName = $_SESSION['org_name'] ?? 'HOSPITAL RECEIPT';
+    $recTitle = ($rec['transaction_type'] === 'REFUND') ? 'IPD REFUND VOUCHER' : 'IPD PAYMENT RECEIPT';
+    $recSaveName = preg_replace('/\s+/', '_', preg_replace('/[\/\\\\:*?"<>|]+/', '-', trim((string)$rec['fullname']) . '_' . trim((string)$rec['receipt_no'])));
+    ?>
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <title><?= htmlspecialchars($recSaveName) ?></title>
+        <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+        <style>
+            @page { margin: 0; size: A4 portrait; }
+            body { font-family: Arial, Helvetica, sans-serif; font-size: 12px; color: #111; background: #fff; padding: 14mm; }
+            .rec-box { max-width: 760px; margin: 0 auto; border: 1.5px solid #222; padding: 18px 22px; }
+            .rec-head { border-bottom: 2px solid #222; padding-bottom: 10px; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: flex-start; }
+            @media print { .no-print { display: none !important; } }
+        </style>
+    </head>
+    <body onload="window.print()">
+        <div class="text-end mb-2 no-print" style="max-width:760px; margin:0 auto;">
+            <button onclick="window.print()" class="btn btn-dark btn-sm fw-bold">PRINT RECEIPT</button>
+            <button onclick="window.close()" class="btn btn-secondary btn-sm fw-bold">CLOSE</button>
+        </div>
+        <div class="rec-box">
+            <div class="rec-head">
+                <div>
+                    <h4 class="fw-bold m-0"><?= htmlspecialchars($hospitalName) ?></h4>
+                    <div class="fw-bold text-primary small mt-1"><?= htmlspecialchars($recTitle) ?></div>
+                </div>
+                <div class="text-end small">
+                    <div><strong>RECEIPT NO:</strong> <?= htmlspecialchars($rec['receipt_no']) ?></div>
+                    <div><strong>DATE:</strong> <?= date('d-M-Y h:i A', strtotime($rec['payment_date'])) ?></div>
+                    <?php if (!empty($rec['bill_no'])): ?>
+                        <div><strong>BILL NO:</strong> <?= htmlspecialchars($rec['bill_no']) ?></div>
+                    <?php endif; ?>
+                </div>
+            </div>
+            <table class="table table-sm table-borderless mb-3">
+                <tr>
+                    <td style="width:120px;"><strong>NAME:-</strong></td>
+                    <td class="fw-bold"><?= htmlspecialchars($rec['fullname']) ?> (<?= htmlspecialchars(($rec['age'] ?? '') . '/' . substr((string)($rec['gender'] ?? ''), 0, 1)) ?>)</td>
+                    <td style="width:120px;"><strong>IPD NO:</strong></td>
+                    <td class="fw-bold"><?= htmlspecialchars($rec['ipd_no']) ?></td>
+                </tr>
+                <tr>
+                    <td><strong>UHID:</strong></td>
+                    <td><?= htmlspecialchars($rec['uhid']) ?></td>
+                    <td><strong>WARD / BED:</strong></td>
+                    <td><?= htmlspecialchars(($rec['room_no'] ?? '-') . ' - ' . ($rec['bed_no'] ?? '-')) ?></td>
+                </tr>
+                <tr>
+                    <td><strong>TXN TYPE:</strong></td>
+                    <td class="fw-bold"><?= htmlspecialchars(his_ipd_tx_type_label((string)$rec['transaction_type'])) ?></td>
+                    <td><strong>STATUS:</strong></td>
+                    <td class="fw-bold"><?= htmlspecialchars($rec['status']) ?></td>
+                </tr>
+            </table>
+            <table class="table table-bordered table-sm mb-3">
+                <thead class="table-light">
+                    <tr>
+                        <th style="width:45px;">#</th>
+                        <th>Payment Mode</th>
+                        <th>Reference / UTR</th>
+                        <th class="text-end">Amount (₹)</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <?php foreach ($recDetails as $i => $d): ?>
+                    <tr>
+                        <td><?= $i + 1 ?></td>
+                        <td class="fw-bold"><?= htmlspecialchars(strtoupper((string)$d['mode_name'])) ?></td>
+                        <td><?= htmlspecialchars($d['reference_no'] ?? '-') ?></td>
+                        <td class="text-end fw-bold">₹<?= number_format((float)$d['amount'], 2) ?></td>
+                    </tr>
+                    <?php endforeach; ?>
+                    <tr class="table-light">
+                        <td colspan="3" class="text-end fw-bold">TOTAL <?= $rec['transaction_type'] === 'REFUND' ? 'REFUNDED' : 'RECEIVED' ?></td>
+                        <td class="text-end fw-bold fs-6">₹<?= number_format((float)$rec['total_amount'], 2) ?></td>
+                    </tr>
+                </tbody>
+            </table>
+            <?php if (!empty($rec['remarks'])): ?>
+                <div class="small mb-3"><strong>Remarks:</strong> <?= htmlspecialchars($rec['remarks']) ?></div>
+            <?php endif; ?>
+            <div class="d-flex justify-content-between pt-4 mt-4 border-top small">
+                <div>Received By: <strong><?= htmlspecialchars($rec['collector_name'] ?? 'Staff') ?></strong></div>
+                <div class="text-end">
+                    <div class="mb-4">&nbsp;</div>
+                    <div style="border-top:1px solid #333; padding-top:4px; min-width:180px;">AUTHORIZED SIGNATORY</div>
+                </div>
+            </div>
+        </div>
+    </body>
+    </html>
+    <?php
+    exit;
 }
 
 /* ==========================================================
@@ -51,6 +169,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($action === 'add_charge' && $ipd_id > 0) {
         $service_date = !empty($_POST['service_date']) ? $_POST['service_date'] . ' ' . date('H:i:s') : date('Y-m-d H:i:s');
         $service_id   = !empty($_POST['service_id']) ? (int)$_POST['service_id'] : null;
+        $charge_head  = strtoupper(trim((string)($_POST['charge_head'] ?? 'MANUAL')));
+        $validHeads   = array_merge(array_keys(his_ipd_charge_heads()), ['OTHER']);
+        if (!in_array($charge_head, $validHeads, true)) {
+            $charge_head = 'MANUAL';
+        }
         $particulars  = trim((string)($_POST['particulars'] ?? ''));
         $unit_label   = trim((string)($_POST['unit_label'] ?? '')) ?: 'unit';
         $qty          = max(1, (int)($_POST['quantity'] ?? 1));
@@ -76,16 +199,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
 
                 $tenant_pdo->prepare("
-                    INSERT INTO ipd_billing_services (org_id, center_id, ipd_id, service_id, particulars, service_date, quantity, unit_label, rate, amount, created_by)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ")->execute([$org_id, $center_id, $ipd_id, $service_id, $particulars !== '' ? $particulars : null, $service_date, $qty, $unit_label, $rate, $amount, $user_id]);
+                    INSERT INTO ipd_billing_services (org_id, center_id, ipd_id, service_id, charge_head, source_module, particulars, service_date, quantity, unit_label, rate, amount, status, created_by)
+                    VALUES (?, ?, ?, ?, ?, 'MANUAL', ?, ?, ?, ?, ?, ?, 1, ?)
+                ")->execute([$org_id, $center_id, $ipd_id, $service_id, $charge_head, $particulars !== '' ? $particulars : null, $service_date, $qty, $unit_label, $rate, $amount, $user_id]);
 
                 $chargeId = (int)$tenant_pdo->lastInsertId();
+                his_ensure_ipd_bill_header($tenant_pdo, $org_id, $center_id, $ipd_id, $user_id);
+                his_recalc_ipd_discount($tenant_pdo, $org_id, $center_id, $ipd_id);
                 audit_log_event($tenant_pdo, [
                     'org_id' => $org_id, 'center_id' => $center_id, 'user_id' => $user_id,
                     'action_type' => 'INSERT', 'module_name' => 'IPD BILLING', 'table_name' => 'ipd_billing_services',
                     'record_id' => $chargeId, 'patient_id' => $chargePatientId, 'transaction_id' => $ipd_id,
-                    'reason' => 'IPD service charge added',
+                    'reason' => 'IPD service charge added (' . $charge_head . ')',
                     'changes' => [
                         ['field_name' => 'particulars', 'old_value' => null, 'new_value' => $particulars],
                         ['field_name' => 'quantity', 'old_value' => null, 'new_value' => $qty . ' ' . $unit_label],
@@ -125,6 +250,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             $tenant_pdo->prepare("DELETE FROM ipd_billing_services WHERE id = ? AND ipd_id = ? AND org_id = ? AND center_id = ?")
                 ->execute([$charge_id, $ipd_id, $org_id, $center_id]);
+            his_recalc_ipd_discount($tenant_pdo, $org_id, $center_id, $ipd_id);
             audit_log_event($tenant_pdo, [
                 'org_id' => $org_id, 'center_id' => $center_id, 'user_id' => $user_id,
                 'action_type' => 'DELETE', 'module_name' => 'IPD BILLING', 'table_name' => 'ipd_billing_services',
@@ -138,6 +264,65 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit;
         } catch (Throwable $e) {
             if ($tenant_pdo->inTransaction()) $tenant_pdo->rollBack();
+            $err = $e->getMessage();
+        }
+    }
+
+    // ACTION: RECORD INTERIM PAYMENT, FINAL SETTLEMENT OR REFUND
+    if ($action === 'record_payment' && $ipd_id > 0) {
+        try {
+            $txType = strtoupper(trim((string)($_POST['transaction_type'] ?? 'INTERIM_DEPOSIT')));
+            $payDate = trim((string)($_POST['payment_date'] ?? date('Y-m-d\TH:i')));
+            $remarks = trim((string)($_POST['payment_remarks'] ?? ''));
+
+            $modeIds = $_POST['pay_mode_ids'] ?? [];
+            $modeAmounts = $_POST['pay_mode_amounts'] ?? [];
+            $modeRefs = $_POST['pay_mode_refs'] ?? [];
+            $lines = [];
+            if (is_array($modeAmounts)) {
+                foreach ($modeAmounts as $k => $rawAmt) {
+                    $amt = round((float)$rawAmt, 2);
+                    $mId = (int)($modeIds[$k] ?? $k);
+                    if ($mId > 0 && $amt > 0) {
+                        $lines[] = [
+                            'payment_mode_id' => $mId,
+                            'amount' => $amt,
+                            'reference_no' => trim((string)($modeRefs[$k] ?? '')),
+                        ];
+                    }
+                }
+            }
+
+            $res = his_record_ipd_payment($tenant_pdo, [
+                'org_id' => $org_id,
+                'center_id' => $center_id,
+                'ipd_id' => $ipd_id,
+                'user_id' => $user_id,
+                'transaction_type' => $txType,
+                'payment_date' => $payDate,
+                'remarks' => $remarks,
+                'lines' => $lines,
+            ]);
+            his_ensure_ipd_bill_header($tenant_pdo, $org_id, $center_id, $ipd_id, $user_id);
+            $label = $txType === 'REFUND' ? 'Refund voucher saved' : 'Payment receipt saved';
+            $_SESSION['swal_success'] = $label . ' (' . $res['receipt_no'] . ' - ₹' . number_format((float)$res['total_amount'], 2) . ').';
+            header('Location: ipd_billing.php?ipd_id=' . $ipd_id . '#paymentsLedgerCard');
+            exit;
+        } catch (Throwable $e) {
+            $err = $e->getMessage();
+        }
+    }
+
+    // ACTION: CANCEL / VOID PAYMENT RECEIPT
+    if ($action === 'cancel_payment' && $ipd_id > 0) {
+        try {
+            $paymentId = (int)($_POST['payment_id'] ?? 0);
+            $cancelReason = trim((string)($_POST['cancel_reason'] ?? 'Receipt cancelled from IPD Billing'));
+            his_cancel_ipd_payment($tenant_pdo, $org_id, $center_id, $paymentId, $user_id, $cancelReason);
+            $_SESSION['swal_success'] = 'Receipt marked as CANCELLED and balances updated.';
+            header('Location: ipd_billing.php?ipd_id=' . $ipd_id . '#paymentsLedgerCard');
+            exit;
+        } catch (Throwable $e) {
             $err = $e->getMessage();
         }
     }
@@ -175,76 +360,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
-    // ACTION: APPLY BILLING TEMPLATE (LAYOUT ONLY, APPEND ITEMS, OR REPLACE ITEMS)
-    if ($action === 'apply_bill_template' && $ipd_id > 0) {
-        $template_id = !empty($_POST['template_id']) ? (int)$_POST['template_id'] : null;
-        $apply_mode  = (string)($_POST['apply_mode'] ?? 'append'); // layout | append | replace
-
-        try {
-            $tenant_pdo->beginTransaction();
-            $admStmt = $tenant_pdo->prepare("SELECT patient_id, admission_date, discharge_date, status FROM ipd_admissions WHERE ipd_id = ? AND org_id = ? AND center_id = ? LIMIT 1 FOR UPDATE");
-            $admStmt->execute([$ipd_id, $org_id, $center_id]);
-            $adm = $admStmt->fetch(PDO::FETCH_ASSOC);
-            if (!$adm) {
-                throw new RuntimeException('IPD admission not found.');
-            }
-
-            $tenant_pdo->prepare("
-                INSERT INTO ipd_billing_meta (org_id, center_id, ipd_id, template_id, updated_by)
-                VALUES (?, ?, ?, ?, ?)
-                ON DUPLICATE KEY UPDATE template_id = VALUES(template_id), updated_by = VALUES(updated_by)
-            ")->execute([$org_id, $center_id, $ipd_id, $template_id, $user_id]);
-
-            if ($template_id && $apply_mode !== 'layout') {
-                if ((int)$adm['status'] !== 1) {
-                    throw new RuntimeException('Line items can only be modified while patient is admitted. Layout updated.');
-                }
-
-                $tplStmt = $tenant_pdo->prepare("SELECT * FROM billing_template_master WHERE template_id = ? AND org_id = ? AND (center_id = ? OR center_id = 0 OR center_id IS NULL) AND status = 1 LIMIT 1");
-                $tplStmt->execute([$template_id, $org_id, $center_id]);
-                $tplRow = $tplStmt->fetch(PDO::FETCH_ASSOC);
-                if (!$tplRow) {
-                    throw new RuntimeException('Selected billing template not found.');
-                }
-                $tpl = his_decode_billing_template($tplRow);
-
-                if ($apply_mode === 'replace') {
-                    $tenant_pdo->prepare("DELETE FROM ipd_billing_services WHERE ipd_id = ? AND org_id = ? AND center_id = ?")
-                        ->execute([$ipd_id, $org_id, $center_id]);
-                }
-
-                $endTs = !empty($adm['discharge_date']) ? strtotime((string)$adm['discharge_date']) : time();
-                $startTs = strtotime((string)$adm['admission_date']) ?: time();
-                $stayDays = max(1, (int)ceil(max(1, $endTs - $startTs) / 86400));
-
-                $insStmt = $tenant_pdo->prepare("
-                    INSERT INTO ipd_billing_services (org_id, center_id, ipd_id, service_id, particulars, service_date, quantity, unit_label, rate, amount, created_by)
-                    VALUES (?, ?, ?, ?, ?, NOW(), ?, ?, ?, ?, ?)
-                ");
-                foreach ($tpl['default_items'] as $it) {
-                    $part = trim((string)($it['particulars'] ?? ''));
-                    if ($part === '') continue;
-                    $qty = !empty($it['use_stay_days']) ? $stayDays : max(1, (int)($it['default_qty'] ?? 1));
-                    $unit = trim((string)($it['unit_label'] ?? '')) ?: 'unit';
-                    $rate = max(0, round((float)($it['default_rate'] ?? 0), 2));
-                    $amt = round($qty * $rate, 2);
-                    $svcId = !empty($it['service_id']) ? (int)$it['service_id'] : null;
-                    $insStmt->execute([$org_id, $center_id, $ipd_id, $svcId, $part, $qty, $unit, $rate, $amt, $user_id]);
-                }
-            }
-
-            $tenant_pdo->commit();
-            $_SESSION['swal_success'] = ($apply_mode === 'layout' || !$template_id)
-                ? 'Bill template layout updated.'
-                : 'Billing template applied cleanly.';
-            header('Location: ipd_billing.php?ipd_id=' . $ipd_id);
-            exit;
-        } catch (Throwable $e) {
-            if ($tenant_pdo->inTransaction()) $tenant_pdo->rollBack();
-            $err = $e->getMessage();
-        }
-    }
-
     // ACTION: SAVE BILL-LEVEL DISCOUNT
     if ($action === 'save_discount' && $ipd_id > 0) {
         try {
@@ -262,7 +377,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new Exception('Discount can only be changed for an admitted patient.');
             }
 
-            $sumStmt = $tenant_pdo->prepare("SELECT COALESCE(SUM(amount), 0) FROM ipd_billing_services WHERE ipd_id = ? AND org_id = ? AND center_id = ?");
+            $sumStmt = $tenant_pdo->prepare("SELECT COALESCE(SUM(amount), 0) FROM ipd_billing_services WHERE ipd_id = ? AND org_id = ? AND center_id = ? AND status = 1");
             $sumStmt->execute([$ipd_id, $org_id, $center_id]);
             $gross = (float)$sumStmt->fetchColumn();
             $discountAmount = $type === 'percent' ? ($gross * min($value, 100) / 100) : min($value, $gross);
@@ -294,6 +409,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     // ACTION: DISCHARGE PATIENT
     if ($action === 'discharge_patient' && $ipd_id > 0) {
         $discharge_date = date('Y-m-d H:i:s');
+        $discharge_note = trim((string)($_POST['discharge_due_note'] ?? ''));
         try {
             $tenant_pdo->beginTransaction();
             $oldStatusStmt=$tenant_pdo->prepare("SELECT status,discharge_date,patient_id,ipd_no FROM ipd_admissions WHERE ipd_id=? AND org_id=? AND center_id=? FOR UPDATE");
@@ -301,7 +417,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if(!$oldStatus) throw new RuntimeException('IPD admission not found for discharge.');
             $tenant_pdo->prepare("UPDATE ipd_admissions SET status = 0, discharge_date = ? WHERE ipd_id = ? AND org_id = ? AND center_id = ?")
                        ->execute([$discharge_date, $ipd_id, $org_id, $center_id]);
-            audit_log_event($tenant_pdo, ['org_id'=>$org_id,'center_id'=>$center_id,'user_id'=>$user_id,'action_type'=>'UPDATE','module_name'=>'IPD BILLING','table_name'=>'ipd_admissions','record_id'=>$ipd_id,'patient_id'=>$oldStatus['patient_id'],'transaction_id'=>$oldStatus['ipd_no'],'reason'=>'Patient discharged','changes'=>[['field_name'=>'status','old_value'=>$oldStatus['status'],'new_value'=>0],['field_name'=>'discharge_date','old_value'=>$oldStatus['discharge_date'],'new_value'=>$discharge_date]]]);
+            his_ensure_ipd_bill_header($tenant_pdo, $org_id, $center_id, $ipd_id, $user_id);
+            $tenant_pdo->prepare("UPDATE ipd_billing_meta SET bill_status = 'SETTLED', finalized_at = COALESCE(finalized_at, ?), updated_by = ? WHERE org_id = ? AND center_id = ? AND ipd_id = ?")
+                       ->execute([$discharge_date, $user_id, $org_id, $center_id, $ipd_id]);
+            audit_log_event($tenant_pdo, ['org_id'=>$org_id,'center_id'=>$center_id,'user_id'=>$user_id,'action_type'=>'UPDATE','module_name'=>'IPD BILLING','table_name'=>'ipd_admissions','record_id'=>$ipd_id,'patient_id'=>$oldStatus['patient_id'],'transaction_id'=>$oldStatus['ipd_no'],'reason'=>$discharge_note !== '' ? ('Patient discharged: ' . $discharge_note) : 'Patient discharged','changes'=>[['field_name'=>'status','old_value'=>$oldStatus['status'],'new_value'=>0],['field_name'=>'discharge_date','old_value'=>$oldStatus['discharge_date'],'new_value'=>$discharge_date]]]);
             $tenant_pdo->commit();
             
             $_SESSION['swal_success'] = "Patient Discharged Successfully! Bed is now available.";
@@ -339,6 +458,11 @@ try {
     $master_services = $tenant_pdo->query("SELECT id, service_name FROM master_doctor_services WHERE org_id = $org_id AND status = 1 ORDER BY service_name ASC")->fetchAll(PDO::FETCH_ASSOC);
 } catch (Exception $e) {}
 
+$payment_modes = [];
+try {
+    $payment_modes = $tenant_pdo->query("SELECT id, mode_name FROM master_payment_modes WHERE status = 1 ORDER BY id ASC")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+} catch (Exception $e) {}
+
 $billing_templates = [];
 
 /* ==========================================================
@@ -348,15 +472,21 @@ $selected = null;
 $bill_items = [];
 $total_charges = 0;
 $advance_paid = 0;
+$interim_paid = 0;
+$final_paid = 0;
+$total_paid = 0;
+$total_refunded = 0;
+$net_paid = 0;
 $balance_due = 0;
+$refundable_amount = 0;
+$raw_balance = 0;
 $discount_data = null;
 $discount_amount = 0;
 $net_charges = 0;
 $bill_meta = null;
-$active_template = null;
-$active_template_id = 0;
 $tpa_preauth = 0;
 $stay_days = 1;
+$ipd_payments = [];
 
 if ($selected_ipd_id > 0) {
     foreach ($patients_list as $pt) {
@@ -364,7 +494,6 @@ if ($selected_ipd_id > 0) {
     }
 
     if ($selected) {
-        $advance_paid = (float)$selected['advance_paid'];
         $endTs = !empty($selected['discharge_date']) ? strtotime((string)$selected['discharge_date']) : time();
         $startTs = strtotime((string)$selected['admission_date']) ?: time();
         $stay_days = max(1, (int)ceil(max(1, $endTs - $startTs) / 86400));
@@ -373,98 +502,63 @@ if ($selected_ipd_id > 0) {
             SELECT bs.*, mds.service_name 
             FROM ipd_billing_services bs
             LEFT JOIN master_doctor_services mds ON bs.service_id = mds.id
-            WHERE bs.ipd_id = ? AND bs.org_id = ? 
+            WHERE bs.ipd_id = ? AND bs.org_id = ? AND bs.status = 1
             ORDER BY bs.id ASC
         ");
         $bStmt->execute([$selected_ipd_id, $org_id]);
         $bill_items = $bStmt->fetchAll(PDO::FETCH_ASSOC);
 
-        foreach ($bill_items as $item) {
-            $total_charges += (float)$item['amount'];
-        }
+        his_ensure_ipd_bill_header($tenant_pdo, $org_id, $center_id, $selected_ipd_id, $user_id);
+        $fin = his_get_ipd_financial_summary($tenant_pdo, $org_id, $center_id, $selected_ipd_id);
+        $total_charges     = $fin['gross_charges'];
+        $discount_data     = $fin['discount_data'];
+        $discount_amount   = $fin['discount_amount'];
+        $net_charges       = $fin['net_charges'];
+        $bill_meta         = $fin['bill_meta'];
+        $tpa_preauth       = $fin['tpa_preauth'];
+        $ipd_payments      = $fin['payments'];
+        $advance_paid      = $fin['advance_paid'];
+        $interim_paid      = $fin['interim_paid'];
+        $final_paid        = $fin['final_paid'];
+        $total_paid        = $fin['total_paid'];
+        $total_refunded    = $fin['total_refunded'];
+        $net_paid          = $fin['net_paid'];
+        $raw_balance       = $fin['raw_balance'];
+        $balance_due       = $fin['balance_payable'];
+        $refundable_amount = $fin['refundable_amount'];
 
-        $dStmt = $tenant_pdo->prepare("SELECT * FROM ipd_billing_discounts WHERE ipd_id = ? AND org_id = ? AND center_id = ? LIMIT 1");
-        $dStmt->execute([$selected_ipd_id, $org_id, $center_id]);
-        $discount_data = $dStmt->fetch(PDO::FETCH_ASSOC) ?: null;
-        $discount_amount = $discount_data ? min($total_charges, (float)$discount_data['discount_amount']) : 0;
-        $net_charges = max(0, $total_charges - $discount_amount);
-
-        try {
-            $mStmt = $tenant_pdo->prepare("SELECT * FROM ipd_billing_meta WHERE ipd_id = ? AND org_id = ? AND center_id = ? LIMIT 1");
-            $mStmt->execute([$selected_ipd_id, $org_id, $center_id]);
-            $bill_meta = $mStmt->fetch(PDO::FETCH_ASSOC) ?: null;
-        } catch (Throwable $e) {}
-
-        $tpa_preauth = $bill_meta ? max(0, (float)$bill_meta['tpa_preauth_amount']) : 0;
-        $balance_due = $net_charges - $advance_paid - $tpa_preauth;
-
-        $ptDeptId = (int)($selected['department_id'] ?? 0);
-        $ptRoomCatId = (int)($selected['room_category_id'] ?? 0);
-
-        // Department-strict & ward-matching template filtering: never show another department's template
-        try {
-            if ($ptDeptId > 0) {
-                $btStmt = $tenant_pdo->prepare("
-                    SELECT btm.*, rc.category_name, d.dept_name
-                    FROM billing_template_master btm
-                    LEFT JOIN master_room_categories rc ON rc.id = btm.room_category_id
-                    LEFT JOIN master_departments d ON d.id = btm.department_id
-                    WHERE btm.org_id = ?
-                      AND (btm.center_id = ? OR btm.center_id = 0 OR btm.center_id IS NULL)
-                      AND btm.status = 1
-                      AND btm.department_id = ?
-                      AND (btm.room_category_id IS NULL OR btm.room_category_id = 0 OR ? <= 0 OR btm.room_category_id = ?)
-                    ORDER BY btm.template_name ASC
-                ");
-                $btStmt->execute([$org_id, $center_id, $ptDeptId, $ptRoomCatId, $ptRoomCatId]);
-                $billing_templates = $btStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
-            }
-            if (empty($billing_templates)) {
-                $btStmt = $tenant_pdo->prepare("
-                    SELECT btm.*, rc.category_name, d.dept_name
-                    FROM billing_template_master btm
-                    LEFT JOIN master_room_categories rc ON rc.id = btm.room_category_id
-                    LEFT JOIN master_departments d ON d.id = btm.department_id
-                    WHERE btm.org_id = ?
-                      AND (btm.center_id = ? OR btm.center_id = 0 OR btm.center_id IS NULL)
-                      AND btm.status = 1
-                      AND (btm.department_id IS NULL OR btm.department_id = 0)
-                      AND (btm.room_category_id IS NULL OR btm.room_category_id = 0 OR ? <= 0 OR btm.room_category_id = ?)
-                    ORDER BY btm.template_name ASC
-                ");
-                $btStmt->execute([$org_id, $center_id, $ptRoomCatId, $ptRoomCatId]);
-                $billing_templates = $btStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
-            }
-        } catch (Throwable $e) {}
-
-        if ($bill_meta && !empty($bill_meta['template_id'])) {
-            $active_template_id = (int)$bill_meta['template_id'];
-        } else {
-            $active_template_id = his_match_billing_template_id(
-                $tenant_pdo,
-                $org_id,
-                $center_id,
-                (int)($selected['room_category_id'] ?? 0),
-                (int)($selected['department_id'] ?? 0)
-            );
-        }
-
-        if ($active_template_id > 0) {
-            $tStmt = $tenant_pdo->prepare("SELECT * FROM billing_template_master WHERE template_id = ? AND org_id = ? LIMIT 1");
-            $tStmt->execute([$active_template_id, $org_id]);
-            $tRow = $tStmt->fetch(PDO::FETCH_ASSOC);
-            if ($tRow) {
-                $active_template = his_decode_billing_template($tRow);
+        $ipd_charge_catalog = his_fetch_patient_ipd_charges_catalog(
+            $tenant_pdo,
+            $org_id,
+            $center_id,
+            (int)($selected['room_category_id'] ?? 0),
+            (int)($selected['category_id'] ?? 0),
+            (int)($selected['insurance_id'] ?? 0)
+        );
+        $daily_ledger = his_get_ipd_daily_ledger($tenant_pdo, $org_id, $center_id, $selected_ipd_id);
+        $head_totals  = his_get_ipd_charge_head_totals($tenant_pdo, $org_id, $center_id, $selected_ipd_id);
+        $bed_tariff_item = null;
+        foreach ($ipd_charge_catalog as $ci) {
+            if ($ci['charge_head'] === 'ROOM') {
+                $bed_tariff_item = $ci;
+                break;
             }
         }
     }
 }
 
-$billOpts = $active_template['options'] ?? his_billing_default_options();
-$billTitle = $active_template['bill_title'] ?? 'FINAL IPD BILL & RECEIPT';
-$billSub   = $active_template['header_subtitle'] ?? '';
-$billSigs  = $active_template['signature_labels'] ?? ['PATIENT / RELATIVE SIGNATURE', 'AUTHORIZED SIGNATORY'];
-$billFooter = $active_template['footer_note'] ?? '';
+$charge_heads_map   = his_ipd_charge_heads();
+$ipd_charge_catalog = $ipd_charge_catalog ?? [];
+$daily_ledger       = $daily_ledger ?? [];
+$head_totals        = $head_totals ?? [];
+$bed_tariff_item    = $bed_tariff_item ?? null;
+$focus_advance      = (isset($_GET['focus']) && $_GET['focus'] === 'advance');
+
+$billOpts   = his_billing_default_options();
+$billTitle  = 'FINAL IPD BILL & RECEIPT';
+$billSub    = '';
+$billSigs   = ['PATIENT / RELATIVE SIGNATURE', 'AUTHORIZED SIGNATORY'];
+$billFooter = '';
 
 require_once __DIR__ . '/layout_header.php';
 ?>
@@ -523,9 +617,6 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
         <div class="card border-0 shadow-sm h-100">
             <div class="card-header bg-white py-2 px-3 border-bottom d-flex justify-content-between align-items-center">
                 <h6 class="mb-0 fw-bold text-dark small"><i class="bi bi-receipt text-primary me-2"></i>IPD BILLING</h6>
-                <a href="billing_template_master.php" class="btn btn-sm btn-outline-primary py-0 px-2" style="font-size:10px;" title="Configure Bill Templates">
-                    <i class="bi bi-sliders"></i> TEMPLATES
-                </a>
             </div>
             <div class="card-body p-0" style="max-height: 85vh; overflow-y: auto;">
                 <div class="p-2 border-bottom">
@@ -559,48 +650,21 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                 <div class="text-center text-muted">
                     <i class="bi bi-calculator display-4 text-primary"></i>
                     <h6 class="mt-3 fw-bold text-secondary">SELECT A PATIENT</h6>
-                    <p class="small mb-3">Choose a patient to manage charges, apply a billing template, or print their bill.</p>
-                    <a href="billing_template_master.php" class="btn btn-sm btn-outline-primary fw-bold">
-                        <i class="bi bi-receipt-cutoff me-1"></i> CONFIGURE BILLING TEMPLATES
-                    </a>
+                    <p class="small mb-0">Choose a patient from the left list to manage charges, payments, receipts, or print their bill.</p>
                 </div>
             </div>
         <?php else: ?>
             <?php $is_admitted = ((int)$selected['status'] === 1); ?>
             <div class="card border-0 shadow-sm h-100">
-                <!-- TOP TEMPLATE TOOLBAR -->
+                <!-- TOP BILL ACTION BAR -->
                 <div class="card-header bg-white py-2 px-3 border-bottom d-flex flex-wrap justify-content-between align-items-center gap-2 print-hide">
-                    <div class="d-flex flex-wrap align-items-center gap-2">
-                        <span class="fw-bold text-dark small"><i class="bi bi-sliders text-primary me-1"></i> BILL TEMPLATE:</span>
-                        <select id="bill_template_select" class="form-select form-select-sm fw-semibold" style="width:240px; font-size:11px;">
-                            <option value="">-- STANDARD BILL FORMAT --</option>
-                            <?php foreach ($billing_templates as $bt): ?>
-                                <?php $scope = !empty($bt['category_name']) ? $bt['category_name'] : (!empty($bt['dept_name']) ? $bt['dept_name'] : 'General'); ?>
-                                <option value="<?= (int)$bt['template_id'] ?>" <?= ($active_template_id === (int)$bt['template_id']) ? 'selected' : '' ?>>
-                                    <?= htmlspecialchars($bt['template_name'] . ' (' . $scope . ')') ?>
-                                </option>
-                            <?php endforeach; ?>
-                        </select>
-                        <button type="button" class="btn btn-sm btn-outline-primary fw-bold" style="font-size:10px;" onclick="confirmApplyBillTemplate()">
-                            APPLY TEMPLATE
-                        </button>
-                    </div>
+                    <div class="fw-bold text-dark small"><i class="bi bi-receipt-cutoff text-primary me-1"></i> IN-PATIENT BILLING &amp; SETTLEMENT</div>
                     <div class="d-flex gap-2">
-                        <a href="billing_template_master.php" class="btn btn-sm btn-outline-secondary fw-bold" style="font-size:10px;">
-                            <i class="bi bi-gear me-1"></i> MANAGE TEMPLATES
-                        </a>
                         <button type="button" class="btn btn-sm btn-dark fw-bold" style="font-size:10px;" onclick="triggerPrintBill()">
                             <i class="bi bi-printer me-1"></i> <?= $is_admitted ? 'PRINT BILL' : 'PRINT FINAL BILL' ?>
                         </button>
                     </div>
                 </div>
-
-                <form id="applyTemplateForm" method="POST" class="d-none">
-                    <input type="hidden" name="billing_action" value="apply_bill_template">
-                    <input type="hidden" name="ipd_id" value="<?= $selected_ipd_id ?>">
-                    <input type="hidden" name="template_id" id="apply_template_id" value="">
-                    <input type="hidden" name="apply_mode" id="apply_template_mode" value="append">
-                </form>
 
                 <div class="card-body" style="padding:.85rem;">
                     
@@ -634,6 +698,9 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                             </div>
                             <div class="text-primary font-monospace fw-bold" style="font-size: 12px; margin-bottom: 4px;">
                                 IPD NO.: <?= htmlspecialchars($selected['ipd_no']) ?> | UHID: <?= htmlspecialchars($selected['uhid']) ?>
+                                <?php if (!empty($bill_meta['bill_no'])): ?>
+                                    | BILL NO.: <?= htmlspecialchars($bill_meta['bill_no']) ?>
+                                <?php endif; ?>
                             </div>
                             <div class="small text-muted keep-case" style="font-size:11px; line-height: 1.45;">
                                 <strong>Admission – Discharge:</strong> <?= date('d M Y', strtotime($selected['admission_date'])) ?>
@@ -660,6 +727,7 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                                 <form id="dischargeForm" method="POST" class="d-none">
                                     <input type="hidden" name="billing_action" value="discharge_patient">
                                     <input type="hidden" name="ipd_id" value="<?= $selected_ipd_id ?>">
+                                    <input type="hidden" name="discharge_due_note" id="discharge_due_note" value="">
                                 </form>
                             <?php endif; ?>
                         </div>
@@ -669,9 +737,164 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                     <div class="row g-2 mb-3 bill-summary-container">
                         <div class="col-md col-6"><div class="bill-summary-box text-center"><div class="text-muted small fw-bold mb-1">SUBTOTAL</div><div class="bill-val text-dark">₹<?= number_format($total_charges, 2) ?></div></div></div>
                         <div class="col-md col-6"><div class="bill-summary-box text-center"><div class="text-muted small fw-bold mb-1">DISCOUNT</div><div class="bill-val text-warning">₹<?= number_format($discount_amount, 2) ?></div></div></div>
-                        <div class="col-md col-6"><div class="bill-summary-box text-center"><div class="text-muted small fw-bold mb-1">ADVANCE</div><div class="bill-val text-success">₹<?= number_format($advance_paid, 2) ?></div></div></div>
+                        <div class="col-md col-6">
+                            <div class="bill-summary-box text-center">
+                                <div class="text-muted small fw-bold mb-1">NET PAID</div>
+                                <div class="bill-val text-success">₹<?= number_format($net_paid, 2) ?></div>
+                                <div class="text-muted keep-case" style="font-size:10px;">
+                                    Paid: ₹<?= number_format($total_paid, 2) ?><?= $total_refunded > 0 ? ' | Ref: ₹' . number_format($total_refunded, 2) : '' ?>
+                                </div>
+                            </div>
+                        </div>
                         <div class="col-md col-6"><div class="bill-summary-box text-center"><div class="text-muted small fw-bold mb-1">TPA APPROVED</div><div class="bill-val text-info">₹<?= number_format($tpa_preauth, 2) ?></div></div></div>
-                        <div class="col-md col-12"><div class="bill-summary-box text-center border-primary bg-primary-subtle"><div class="text-primary small fw-bold mb-1">BALANCE PAYABLE</div><div class="bill-val <?= $balance_due > 0 ? 'text-danger' : 'text-success' ?>">₹<?= number_format(max(0, $balance_due), 2) ?></div></div></div>
+                        <div class="col-md col-12">
+                            <?php if ($refundable_amount > 0): ?>
+                                <div class="bill-summary-box text-center border-success bg-success-subtle">
+                                    <div class="text-success small fw-bold mb-1">REFUNDABLE TO PATIENT</div>
+                                    <div class="bill-val text-success">₹<?= number_format($refundable_amount, 2) ?></div>
+                                </div>
+                            <?php else: ?>
+                                <div class="bill-summary-box text-center border-primary bg-primary-subtle">
+                                    <div class="text-primary small fw-bold mb-1">BALANCE PAYABLE</div>
+                                    <div class="bill-val <?= $balance_due > 0 ? 'text-danger' : 'text-success' ?>">₹<?= number_format($balance_due, 2) ?></div>
+                                </div>
+                            <?php endif; ?>
+                        </div>
+                    </div>
+
+                    <!-- PAYMENTS, ADVANCE & RECEIPTS LEDGER CARD (SCREEN ONLY) -->
+                    <div class="card border shadow-none mb-3 print-hide" id="paymentsLedgerCard">
+                        <div class="card-header bg-light py-2 px-3 border-bottom d-flex justify-content-between align-items-center flex-wrap gap-2">
+                            <h6 class="mb-0 fw-bold text-dark small"><i class="bi bi-wallet2 text-success me-2"></i>PAYMENTS, ADVANCE &amp; RECEIPTS LEDGER</h6>
+                            <span class="badge bg-white text-dark border"><?= count($ipd_payments) ?> Receipt<?= count($ipd_payments) === 1 ? '' : 's' ?></span>
+                        </div>
+                        <div class="card-body p-3">
+                            <div class="row g-3">
+                                <div class="col-lg-5 border-end">
+                                    <form method="POST" id="ipdPaymentForm">
+                                        <input type="hidden" name="billing_action" value="record_payment">
+                                        <input type="hidden" name="ipd_id" value="<?= $selected_ipd_id ?>">
+                                        <div class="row g-2 mb-2">
+                                            <div class="col-6">
+                                                <label class="form-label small fw-bold mb-1">TRANSACTION TYPE</label>
+                                                <select name="transaction_type" id="pay_tx_type" class="form-select compact-input" onchange="onPayTxTypeChange()">
+                                                    <option value="ADVANCE" <?= $focus_advance ? 'selected' : '' ?>>ADVANCE</option>
+                                                    <option value="FINAL_SETTLEMENT" <?= (!$focus_advance && $balance_due > 0) ? 'selected' : '' ?>>FINAL SETTLEMENT</option>
+                                                    <option value="REFUND" <?= (!$focus_advance && $refundable_amount > 0) ? 'selected' : '' ?>>REFUND</option>
+                                                </select>
+                                            </div>
+                                            <div class="col-6">
+                                                <label class="form-label small fw-bold mb-1">PAYMENT DATE</label>
+                                                <input type="datetime-local" name="payment_date" class="form-control compact-input keep-case" value="<?= date('Y-m-d\TH:i') ?>" required>
+                                            </div>
+                                        </div>
+
+                                        <div class="d-flex justify-content-between align-items-center mb-1">
+                                            <label class="form-label small fw-bold mb-0">PAYMENT MODES &amp; BREAKUP</label>
+                                            <?php if ($balance_due > 0): ?>
+                                                <button type="button" class="btn btn-link p-0 small fw-bold text-decoration-none" onclick="fillSuggestedPayAmount(<?= json_encode(round($balance_due, 2)) ?>, 'FINAL_SETTLEMENT')">Fill Due ₹<?= number_format($balance_due, 2) ?></button>
+                                            <?php elseif ($refundable_amount > 0): ?>
+                                                <button type="button" class="btn btn-link p-0 small fw-bold text-success text-decoration-none" onclick="fillSuggestedPayAmount(<?= json_encode(round($refundable_amount, 2)) ?>, 'REFUND')">Fill Refund ₹<?= number_format($refundable_amount, 2) ?></button>
+                                            <?php endif; ?>
+                                        </div>
+
+                                        <div class="border rounded p-2 bg-light mb-2" style="max-height:190px; overflow-y:auto;">
+                                            <?php foreach ($payment_modes as $idx => $pm): ?>
+                                                <?php
+                                                    $pmId = (int)$pm['id'];
+                                                    $pmName = strtoupper((string)$pm['mode_name']);
+                                                    $isCash = (strtolower((string)$pm['mode_name']) === 'cash');
+                                                    $defaultFillAmt = ($idx === 0) ? ($balance_due > 0 ? round($balance_due, 2) : ($refundable_amount > 0 ? round($refundable_amount, 2) : 0)) : 0;
+                                                ?>
+                                                <div class="row g-1 align-items-center mb-1">
+                                                    <div class="col-4">
+                                                        <span class="small fw-bold text-dark"><?= htmlspecialchars($pmName) ?></span>
+                                                        <input type="hidden" name="pay_mode_ids[<?= $pmId ?>]" value="<?= $pmId ?>">
+                                                    </div>
+                                                    <div class="col-4">
+                                                        <input type="number" name="pay_mode_amounts[<?= $pmId ?>]" class="form-control compact-input pay-split-amt <?= $idx === 0 ? 'pay-primary-amt' : '' ?>" min="0" step="0.01" placeholder="0.00" value="<?= $defaultFillAmt > 0 ? htmlspecialchars((string)$defaultFillAmt) : '' ?>" oninput="recalcPaySplitTotal()">
+                                                    </div>
+                                                    <div class="col-4">
+                                                        <?php if (!$isCash): ?>
+                                                            <input type="text" name="pay_mode_refs[<?= $pmId ?>]" class="form-control compact-input keep-case" placeholder="Ref / UTR">
+                                                        <?php else: ?>
+                                                            <input type="hidden" name="pay_mode_refs[<?= $pmId ?>]" value="">
+                                                            <span class="text-muted" style="font-size:10px;">Cash Counter</span>
+                                                        <?php endif; ?>
+                                                    </div>
+                                                </div>
+                                            <?php endforeach; ?>
+                                            <div class="d-flex justify-content-between border-top pt-1 mt-1 small fw-bold">
+                                                <span>TOTAL ENTRY:</span>
+                                                <span id="paySplitTotalDisplay" class="text-primary">₹<?= number_format($balance_due > 0 ? $balance_due : ($refundable_amount > 0 ? $refundable_amount : 0), 2) ?></span>
+                                            </div>
+                                        </div>
+
+                                        <div class="row g-2 align-items-end">
+                                            <div class="col-7">
+                                                <input type="text" name="payment_remarks" class="form-control compact-input keep-case" maxlength="255" placeholder="Remarks / Note (optional)">
+                                            </div>
+                                            <div class="col-5">
+                                                <button type="submit" class="btn btn-success compact-input w-100 fw-bold">SAVE RECEIPT</button>
+                                            </div>
+                                        </div>
+                                    </form>
+                                </div>
+                                <div class="col-lg-7">
+                                    <div class="table-responsive" style="max-height:260px; overflow-y:auto;">
+                                        <table class="table table-sm table-hover align-middle mb-0" style="font-size:11px;">
+                                            <thead class="table-light">
+                                                <tr>
+                                                    <th>Receipt No.</th>
+                                                    <th>Date</th>
+                                                    <th>Type</th>
+                                                    <th>Mode Breakup</th>
+                                                    <th class="text-end">Amount</th>
+                                                    <th class="text-center">Actions</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                <?php if (empty($ipd_payments)): ?>
+                                                    <tr><td colspan="6" class="text-center text-muted py-4">NO PAYMENTS OR ADVANCES RECORDED YET.</td></tr>
+                                                <?php else: ?>
+                                                    <?php foreach ($ipd_payments as $p): ?>
+                                                        <?php $isVoid = ($p['status'] !== 'ACTIVE'); ?>
+                                                        <tr class="<?= $isVoid ? 'table-secondary text-decoration-line-through text-muted' : '' ?>">
+                                                            <td class="fw-bold font-monospace"><?= htmlspecialchars($p['receipt_no']) ?></td>
+                                                            <td class="keep-case"><?= date('d-M-Y h:i A', strtotime($p['payment_date'])) ?></td>
+                                                            <td>
+                                                                <?php
+                                                                    $tBadge = 'bg-info-subtle text-info';
+                                                                    if ($p['transaction_type'] === 'FINAL_SETTLEMENT') $tBadge = 'bg-success-subtle text-success';
+                                                                    elseif ($p['transaction_type'] === 'REFUND') $tBadge = 'bg-danger-subtle text-danger';
+                                                                ?>
+                                                                <span class="badge <?= $tBadge ?>"><?= htmlspecialchars(his_ipd_tx_type_label((string)$p['transaction_type'])) ?></span>
+                                                                <?php if ($isVoid): ?><span class="badge bg-secondary ms-1">VOID</span><?php endif; ?>
+                                                            </td>
+                                                            <td class="keep-case"><?= htmlspecialchars($p['mode_summary']) ?></td>
+                                                            <td class="text-end fw-bold <?= $p['transaction_type'] === 'REFUND' ? 'text-danger' : 'text-success' ?>">
+                                                                <?= $p['transaction_type'] === 'REFUND' ? '-' : '' ?>₹<?= number_format((float)$p['total_amount'], 2) ?>
+                                                            </td>
+                                                            <td class="text-center text-nowrap">
+                                                                <a href="?action=print_receipt&ipd_id=<?= $selected_ipd_id ?>&payment_id=<?= (int)$p['payment_id'] ?>" target="_blank" class="btn btn-sm btn-outline-dark py-0 px-1" title="Print Receipt"><i class="bi bi-printer"></i></a>
+                                                                <?php if ($is_admitted && !$isVoid): ?>
+                                                                    <form method="POST" class="d-inline" onsubmit="return confirm('Cancel/Void this receipt?');">
+                                                                        <input type="hidden" name="billing_action" value="cancel_payment">
+                                                                        <input type="hidden" name="ipd_id" value="<?= $selected_ipd_id ?>">
+                                                                        <input type="hidden" name="payment_id" value="<?= (int)$p['payment_id'] ?>">
+                                                                        <button type="submit" class="btn btn-sm btn-outline-danger py-0 px-1" title="Void Receipt"><i class="bi bi-x-circle"></i></button>
+                                                                    </form>
+                                                                <?php endif; ?>
+                                                            </td>
+                                                        </tr>
+                                                    <?php endforeach; ?>
+                                                <?php endif; ?>
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
                     </div>
 
                     <?php if($is_admitted): ?>
@@ -714,43 +937,80 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                     </div>
 
                     <!-- ADD NEW SERVICE / PARTICULARS CHARGE -->
-                    <div class="card border shadow-none mb-4 add-charge-section print-hide">
-                        <div class="card-header bg-light py-2 px-3 border-bottom">
+                    <div class="card border shadow-none mb-3 add-charge-section print-hide">
+                        <div class="card-header bg-light py-2 px-3 border-bottom d-flex justify-content-between align-items-center flex-wrap gap-2">
                             <h6 class="mb-0 fw-bold text-dark small"><i class="bi bi-plus-circle text-primary me-2"></i>ADD SERVICE / PARTICULARS CHARGE</h6>
+                            <div class="d-flex align-items-center gap-2">
+                                <?php if ($bed_tariff_item): ?>
+                                    <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2 fw-bold" style="font-size:10px;" onclick='autoFillBedRent(<?= json_encode($bed_tariff_item) ?>, <?= (int)$stay_days ?>)'>
+                                        <i class="bi bi-hospital me-1"></i> FILL BED RENT (<?= (int)$stay_days ?> DAYS @ ₹<?= number_format((float)$bed_tariff_item['rate'], 2) ?>)
+                                    </button>
+                                <?php endif; ?>
+                                <a href="master_ipd_tariff.php" class="btn btn-sm btn-outline-secondary py-0 px-2 fw-bold" style="font-size:10px;">
+                                    <i class="bi bi-sliders me-1"></i> IPD TARIFFS
+                                </a>
+                            </div>
                         </div>
                         <div class="card-body p-3">
                             <form method="POST">
                                 <input type="hidden" name="billing_action" value="add_charge">
                                 <input type="hidden" name="ipd_id" value="<?= $selected_ipd_id ?>">
-                                <div class="row g-2 align-items-end">
+                                <div class="row g-2 align-items-end mb-2">
                                     <div class="col-md-2">
                                         <label class="form-label" style="font-size:9px; font-weight:800;">DATE</label>
                                         <input type="date" name="service_date" class="form-control compact-input fw-bold" value="<?= date('Y-m-d') ?>" required>
                                     </div>
+                                    <div class="col-md-4">
+                                        <label class="form-label" style="font-size:9px; font-weight:800;">IPD TARIFF ITEM (BED / NURSING / O2 / AUTO-RATE)</label>
+                                        <select id="add_tariff_charge_id" class="form-select compact-input border-primary fw-semibold" onchange="onIpdTariffPick(this)">
+                                            <option value="">-- SELECT IPD CHARGE / CUSTOM --</option>
+                                            <?php foreach ($ipd_charge_catalog as $ci): ?>
+                                                <option value="<?= (int)$ci['charge_id'] ?>"
+                                                        data-head="<?= htmlspecialchars($ci['charge_head'], ENT_QUOTES) ?>"
+                                                        data-name="<?= htmlspecialchars($ci['charge_name'], ENT_QUOTES) ?>"
+                                                        data-unit="<?= htmlspecialchars($ci['unit_label'], ENT_QUOTES) ?>"
+                                                        data-rate="<?= htmlspecialchars((string)$ci['rate'], ENT_QUOTES) ?>"
+                                                        data-source="<?= htmlspecialchars($ci['source'], ENT_QUOTES) ?>">
+                                                    <?= htmlspecialchars($ci['charge_name'] . ' — ₹' . number_format((float)$ci['rate'], 2) . ' / ' . $ci['unit_label']) ?>
+                                                </option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    </div>
                                     <div class="col-md-3">
-                                        <label class="form-label" style="font-size:9px; font-weight:800;">MASTER SERVICE (OPTIONAL)</label>
+                                        <label class="form-label" style="font-size:9px; font-weight:800;">CHARGE HEAD</label>
+                                        <select name="charge_head" id="add_charge_head" class="form-select compact-input">
+                                            <?php foreach ($charge_heads_map as $hk => $hl): ?>
+                                                <option value="<?= htmlspecialchars($hk) ?>" <?= $hk === 'MANUAL' ? 'selected' : '' ?>><?= htmlspecialchars($hl) ?></option>
+                                            <?php endforeach; ?>
+                                        </select>
+                                    </div>
+                                    <div class="col-md-3">
+                                        <label class="form-label" style="font-size:9px; font-weight:800;">DOCTOR SERVICE (OPTIONAL)</label>
                                         <select name="service_id" id="add_service_id" class="form-select compact-input" onchange="onMasterServicePick(this)">
-                                            <option value="">-- CUSTOM / SELECT --</option>
+                                            <option value="">-- CUSTOM / NONE --</option>
                                             <?php foreach($master_services as $ms): ?>
                                                 <option value="<?= $ms['id'] ?>"><?= htmlspecialchars($ms['service_name']) ?></option>
                                             <?php endforeach; ?>
                                         </select>
                                     </div>
-                                    <div class="col-md-3">
+                                </div>
+                                <div class="row g-2 align-items-end">
+                                    <div class="col-md-5">
                                         <label class="form-label" style="font-size:9px; font-weight:800;">PARTICULARS *</label>
-                                        <input type="text" name="particulars" id="add_particulars" class="form-control compact-input keep-case" placeholder="e.g. Private ward room rent (AC single room)" required>
+                                        <input type="text" name="particulars" id="add_particulars" class="form-control compact-input keep-case" placeholder="e.g. Private ward room rent / Nursing Care / Oxygen (O2)" required>
+                                        <small id="tariffRateHint" class="text-primary fw-bold d-none" style="font-size:10px;"></small>
                                     </div>
-                                    <div class="col-md-1">
+                                    <div class="col-md-2">
                                         <label class="form-label" style="font-size:9px; font-weight:800;">QTY *</label>
                                         <input type="number" name="quantity" id="calc_qty" class="form-control compact-input" value="1" min="1" required>
                                     </div>
-                                    <div class="col-md-1">
+                                    <div class="col-md-2">
                                         <label class="form-label" style="font-size:9px; font-weight:800;">UNIT</label>
-                                        <input type="text" name="unit_label" class="form-control compact-input keep-case" value="days" placeholder="days">
+                                        <input type="text" name="unit_label" id="add_unit_label" class="form-control compact-input keep-case" value="days" placeholder="days / hour">
                                     </div>
-                                    <div class="col-md-1">
+                                    <div class="col-md-2">
                                         <label class="form-label" style="font-size:9px; font-weight:800;">RATE (₹) *</label>
-                                        <input type="number" name="rate" id="calc_rate" class="form-control compact-input" value="0" min="0" step="0.01" required>
+                                        <input type="number" name="rate" id="calc_rate" class="form-control compact-input fw-bold" value="0" min="0" step="0.01" required>
                                     </div>
                                     <div class="col-md-1">
                                         <button type="submit" class="btn btn-primary compact-input w-100 fw-bold">ADD</button>
@@ -758,6 +1018,71 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                                 </div>
                             </form>
                         </div>
+                    </div>
+                    <?php endif; ?>
+
+                    <?php if (!empty($daily_ledger)): ?>
+                    <!-- DAY-BY-DAY LEDGER (CHARGES VS ADVANCE) -->
+                    <div class="card border shadow-none mb-3 print-hide" id="dailyLedgerCard">
+                        <div class="card-header bg-light py-2 px-3 border-bottom d-flex justify-content-between align-items-center">
+                            <h6 class="mb-0 fw-bold text-dark small"><i class="bi bi-calendar3 text-info me-2"></i>DAY-BY-DAY STATEMENT (DAILY CHARGES VS ADVANCE)</h6>
+                            <span class="badge bg-white text-dark border"><?= count($daily_ledger) ?> Day<?= count($daily_ledger) === 1 ? '' : 's' ?> Recorded</span>
+                        </div>
+                        <div class="card-body p-0">
+                            <div class="table-responsive" style="max-height:240px; overflow-y:auto;">
+                                <table class="table table-sm table-hover align-middle mb-0" style="font-size:11px;">
+                                    <thead class="table-light">
+                                        <tr>
+                                            <th class="ps-3">Day</th>
+                                            <th>Date</th>
+                                            <th>Charges Added That Day</th>
+                                            <th class="text-end">Day Charges</th>
+                                            <th class="text-end">Day Paid (Advance / Settled)</th>
+                                            <th class="text-end pe-3">Running Net Balance</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        <?php foreach ($daily_ledger as $dl): ?>
+                                            <tr>
+                                                <td class="ps-3 fw-bold text-primary">Day <?= (int)$dl['day_no'] ?></td>
+                                                <td class="fw-semibold"><?= date('d-M-Y', strtotime($dl['date'])) ?></td>
+                                                <td class="keep-case" style="max-width:260px;">
+                                                    <?= !empty($dl['charge_items']) ? htmlspecialchars(implode(', ', $dl['charge_items'])) : '<span class="text-muted">-</span>' ?>
+                                                    <?php if (!empty($dl['receipts'])): ?>
+                                                        <div class="text-success" style="font-size:10px;"><?= htmlspecialchars(implode(' | ', $dl['receipts'])) ?></div>
+                                                    <?php endif; ?>
+                                                </td>
+                                                <td class="text-end fw-semibold">₹<?= number_format((float)$dl['charges_total'], 2) ?></td>
+                                                <td class="text-end fw-bold text-success">
+                                                    <?= $dl['net_paid_day'] >= 0 ? '' : '-' ?>₹<?= number_format(abs((float)$dl['net_paid_day']), 2) ?>
+                                                </td>
+                                                <td class="text-end pe-3 fw-bold <?= $dl['running_balance'] > 0 ? 'text-danger' : 'text-success' ?>">
+                                                    <?php if ($dl['running_balance'] > 0): ?>
+                                                        Due ₹<?= number_format((float)$dl['running_balance'], 2) ?>
+                                                    <?php elseif ($dl['running_balance'] < 0): ?>
+                                                        Extra Adv ₹<?= number_format(abs((float)$dl['running_balance']), 2) ?>
+                                                    <?php else: ?>
+                                                        Settled ₹0.00
+                                                    <?php endif; ?>
+                                                </td>
+                                            </tr>
+                                        <?php endforeach; ?>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                    <?php endif; ?>
+
+                    <?php if (!empty($head_totals)): ?>
+                    <!-- HEAD-WISE EXPENSE SUMMARY STRIP -->
+                    <div class="d-flex flex-wrap gap-2 mb-3 print-hide">
+                        <?php foreach ($head_totals as $ht): ?>
+                            <div class="border rounded px-2 py-1 bg-light small">
+                                <span class="text-muted fw-bold" style="font-size:10px;"><?= htmlspecialchars($ht['label']) ?>:</span>
+                                <span class="fw-bold text-dark ms-1">₹<?= number_format((float)$ht['total_amount'], 2) ?></span>
+                            </div>
+                        <?php endforeach; ?>
                     </div>
                     <?php endif; ?>
 
@@ -797,7 +1122,12 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                                             <tr>
                                                 <?php if ($showSerial): ?><td class="ps-2 text-secondary align-middle"><?= $idx + 1 ?></td><?php endif; ?>
                                                 <?php if ($showDate): ?><td class="fw-semibold text-secondary align-middle"><?= date('d-M-Y', strtotime($item['service_date'])) ?></td><?php endif; ?>
-                                                <td class="fw-semibold text-dark align-middle keep-case"><?= htmlspecialchars($partLabel) ?></td>
+                                                <td class="fw-semibold text-dark align-middle keep-case">
+                                                    <?= htmlspecialchars($partLabel) ?>
+                                                    <?php if (!empty($item['charge_head']) && $item['charge_head'] !== 'MANUAL'): ?>
+                                                        <span class="badge bg-light text-secondary border ms-1 print-hide" style="font-size:9px;"><?= htmlspecialchars($item['charge_head']) ?></span>
+                                                    <?php endif; ?>
+                                                </td>
                                                 <td class="text-end align-middle keep-case"><?= (int)$item['quantity'] ?><?= $showUnit ? ' ' . htmlspecialchars($uLabel) : '' ?></td>
                                                 <td class="text-end align-middle"><?= number_format((float)$item['rate'], 2) ?></td>
                                                 <td class="text-end pe-2 fw-bold text-dark align-middle"><?= number_format((float)$item['amount'], 2) ?></td>
@@ -828,13 +1158,24 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                                         </tr>
                                         <?php endif; ?>
                                         <?php if (!empty($billOpts['show_advance'])): ?>
-                                        <tr class="totals-row">
-                                            <td colspan="<?= $labelCols ?>" class="text-end fw-bold text-success">
-                                                Less: Advance Deposit<?= !empty($selected['receipt_no']) ? ' (Receipt #' . htmlspecialchars((string)$selected['receipt_no']) . ')' : '' ?>
-                                            </td>
-                                            <td class="text-end pe-2 fw-bold text-success"><?= $advance_paid > 0 ? '-' : '' ?>₹<?= number_format($advance_paid, 2) ?></td>
-                                            <?php if ($is_admitted): ?><td class="print-hide"></td><?php endif; ?>
-                                        </tr>
+                                            <?php
+                                                $activeReceipts = array_values(array_filter($ipd_payments, static fn($p) => $p['status'] === 'ACTIVE' && $p['transaction_type'] !== 'REFUND'));
+                                                $receiptRefs = implode(', ', array_map(static fn($p) => (string)$p['receipt_no'], $activeReceipts));
+                                            ?>
+                                            <tr class="totals-row">
+                                                <td colspan="<?= $labelCols ?>" class="text-end fw-bold text-success">
+                                                    Less: Advance &amp; Payments Received<?= $receiptRefs !== '' ? ' (' . htmlspecialchars($receiptRefs) . ')' : '' ?>
+                                                </td>
+                                                <td class="text-end pe-2 fw-bold text-success"><?= $total_paid > 0 ? '-' : '' ?>₹<?= number_format($total_paid, 2) ?></td>
+                                                <?php if ($is_admitted): ?><td class="print-hide"></td><?php endif; ?>
+                                            </tr>
+                                            <?php if ($total_refunded > 0): ?>
+                                            <tr class="totals-row">
+                                                <td colspan="<?= $labelCols ?>" class="text-end fw-bold text-danger">Add: Refunds Issued to Patient</td>
+                                                <td class="text-end pe-2 fw-bold text-danger">+₹<?= number_format($total_refunded, 2) ?></td>
+                                                <?php if ($is_admitted): ?><td class="print-hide"></td><?php endif; ?>
+                                            </tr>
+                                            <?php endif; ?>
                                         <?php endif; ?>
                                         <?php if (!empty($billOpts['show_tpa_section'])): ?>
                                         <tr class="totals-row">
@@ -844,8 +1185,13 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                                         </tr>
                                         <?php endif; ?>
                                         <tr class="totals-row totals-row-final">
-                                            <td colspan="<?= $labelCols ?>" class="text-end fw-bold <?= $balance_due > 0 ? 'text-danger' : 'text-success' ?>">Balance Payable</td>
-                                            <td class="text-end pe-2 fw-bold <?= $balance_due > 0 ? 'text-danger' : 'text-success' ?>">₹<?= number_format(max(0, $balance_due), 2) ?></td>
+                                            <?php if ($refundable_amount > 0): ?>
+                                                <td colspan="<?= $labelCols ?>" class="text-end fw-bold text-success">Refundable to Patient</td>
+                                                <td class="text-end pe-2 fw-bold text-success">₹<?= number_format($refundable_amount, 2) ?></td>
+                                            <?php else: ?>
+                                                <td colspan="<?= $labelCols ?>" class="text-end fw-bold <?= $balance_due > 0 ? 'text-danger' : 'text-success' ?>">Balance Payable</td>
+                                                <td class="text-end pe-2 fw-bold <?= $balance_due > 0 ? 'text-danger' : 'text-success' ?>">₹<?= number_format($balance_due, 2) ?></td>
+                                            <?php endif; ?>
                                             <?php if ($is_admitted): ?><td class="print-hide"></td><?php endif; ?>
                                         </tr>
                                     <?php endif; ?>
@@ -899,56 +1245,155 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
 function onMasterServicePick(sel) {
     const opt = sel.options[sel.selectedIndex];
     const partInput = document.getElementById('add_particulars');
+    const headSel = document.getElementById('add_charge_head');
     if (partInput && opt && sel.value) {
         partInput.value = opt.text.trim();
+        if (headSel) headSel.value = 'DOCTOR';
     }
 }
 
-function confirmApplyBillTemplate() {
-    const tid = document.getElementById('bill_template_select')?.value || '';
-    document.getElementById('apply_template_id').value = tid;
-    if (!tid) {
-        document.getElementById('apply_template_mode').value = 'layout';
-        document.getElementById('applyTemplateForm').submit();
+function onIpdTariffPick(sel) {
+    const opt = sel.options[sel.selectedIndex];
+    const hint = document.getElementById('tariffRateHint');
+    if (!opt || !sel.value) {
+        if (hint) hint.classList.add('d-none');
         return;
     }
+    const head = opt.getAttribute('data-head') || 'MANUAL';
+    const name = opt.getAttribute('data-name') || '';
+    const unit = opt.getAttribute('data-unit') || 'unit';
+    const rate = opt.getAttribute('data-rate') || '0';
+    const src  = opt.getAttribute('data-source') || 'Default Rate';
 
-    const hasItems = <?= count($bill_items) > 0 ? 'true' : 'false' ?>;
-    if (!hasItems) {
-        document.getElementById('apply_template_mode').value = 'append';
-        document.getElementById('applyTemplateForm').submit();
-        return;
+    const headSel = document.getElementById('add_charge_head');
+    const partEl  = document.getElementById('add_particulars');
+    const unitEl  = document.getElementById('add_unit_label');
+    const rateEl  = document.getElementById('calc_rate');
+    if (headSel) headSel.value = head;
+    if (partEl) partEl.value = name;
+    if (unitEl) unitEl.value = unit;
+    if (rateEl) rateEl.value = Number(rate).toFixed(2);
+    if (hint) {
+        hint.textContent = 'Auto-filled from ' + src + ' (₹' + Number(rate).toFixed(2) + ' / ' + unit + ')';
+        hint.classList.remove('d-none');
     }
+}
 
-    Swal.fire({
-        title: 'Apply Billing Template?',
-        text: 'Choose how to apply this template to the patient bill:',
-        icon: 'question',
-        showCancelButton: true,
-        showDenyButton: true,
-        showCloseButton: true,
-        confirmButtonText: 'Add Template Items',
-        denyButtonText: 'Replace Existing Items',
-        cancelButtonText: 'Layout Only'
-    }).then(res => {
-        if (res.isConfirmed) {
-            document.getElementById('apply_template_mode').value = 'append';
-            document.getElementById('applyTemplateForm').submit();
-        } else if (res.isDenied) {
-            document.getElementById('apply_template_mode').value = 'replace';
-            document.getElementById('applyTemplateForm').submit();
-        } else if (res.dismiss === Swal.DismissReason.cancel) {
-            document.getElementById('apply_template_mode').value = 'layout';
-            document.getElementById('applyTemplateForm').submit();
-        }
+function autoFillBedRent(item, stayDays) {
+    const tariffSel = document.getElementById('add_tariff_charge_id');
+    const headSel   = document.getElementById('add_charge_head');
+    const partEl    = document.getElementById('add_particulars');
+    const qtyEl     = document.getElementById('calc_qty');
+    const unitEl    = document.getElementById('add_unit_label');
+    const rateEl    = document.getElementById('calc_rate');
+    const hint      = document.getElementById('tariffRateHint');
+
+    if (tariffSel) tariffSel.value = String(item.charge_id || '');
+    if (headSel) headSel.value = item.charge_head || 'ROOM';
+    if (partEl) partEl.value = item.charge_name || 'BED RENT';
+    if (qtyEl) qtyEl.value = String(Math.max(1, Number(stayDays || 1)));
+    if (unitEl) unitEl.value = item.unit_label || 'day';
+    if (rateEl) rateEl.value = Number(item.rate || 0).toFixed(2);
+    if (hint) {
+        hint.textContent = 'Filled ' + stayDays + ' day(s) @ ₹' + Number(item.rate || 0).toFixed(2) + ' (' + (item.source || 'Tariff') + ') — click ADD to post.';
+        hint.classList.remove('d-none');
+    }
+    partEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+function recalcPaySplitTotal() {
+    let total = 0;
+    document.querySelectorAll('.pay-split-amt').forEach(el => {
+        total += parseFloat(el.value || '0') || 0;
     });
+    const out = document.getElementById('paySplitTotalDisplay');
+    if (out) out.textContent = '₹' + total.toFixed(2);
+}
+
+function fillSuggestedPayAmount(amt, txType) {
+    const sel = document.getElementById('pay_tx_type');
+    if (sel && txType) sel.value = txType;
+    document.querySelectorAll('.pay-split-amt').forEach((el, idx) => {
+        el.value = idx === 0 ? Number(amt).toFixed(2) : '';
+    });
+    recalcPaySplitTotal();
+}
+
+function onPayTxTypeChange() {
+    const txType = document.getElementById('pay_tx_type')?.value || '';
+    const dueAmt = <?= json_encode(round($balance_due, 2)) ?>;
+    const refAmt = <?= json_encode(round($refundable_amount, 2)) ?>;
+    if (txType === 'FINAL_SETTLEMENT' && dueAmt > 0) {
+        fillSuggestedPayAmount(dueAmt, 'FINAL_SETTLEMENT');
+    } else if (txType === 'REFUND' && refAmt > 0) {
+        fillSuggestedPayAmount(refAmt, 'REFUND');
+    }
 }
 
 window.confirmDischarge = function() {
+    const balanceDue = <?= json_encode(round($balance_due, 2)) ?>;
+    const refundable = <?= json_encode(round($refundable_amount, 2)) ?>;
+
+    if (balanceDue > 0) {
+        Swal.fire({
+            title: 'Pending Balance Payable: ₹' + balanceDue.toFixed(2),
+            text: 'Record a Final Settlement payment first, or enter an approval note to discharge with due balance.',
+            icon: 'warning',
+            input: 'text',
+            inputPlaceholder: 'Credit / Due approval note (required if discharging with due)',
+            showCancelButton: true,
+            showDenyButton: true,
+            confirmButtonColor: '#dc3545',
+            denyButtonColor: '#198754',
+            confirmButtonText: 'Discharge With Due',
+            denyButtonText: 'Go To Payment',
+            cancelButtonText: 'Cancel',
+            preConfirm: (note) => {
+                if (!note || !note.trim()) {
+                    Swal.showValidationMessage('Please enter a credit/due approval reason or click Go To Payment.');
+                    return false;
+                }
+                return note.trim();
+            }
+        }).then((result) => {
+            if (result.isConfirmed) {
+                document.getElementById('discharge_due_note').value = result.value || '';
+                document.getElementById('dischargeForm').submit();
+            } else if (result.isDenied) {
+                document.getElementById('paymentsLedgerCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                fillSuggestedPayAmount(balanceDue, 'FINAL_SETTLEMENT');
+            }
+        });
+        return;
+    }
+
+    if (refundable > 0) {
+        Swal.fire({
+            title: 'Refundable Balance: ₹' + refundable.toFixed(2),
+            text: 'Patient has overpaid advance. Issue a Refund receipt first or confirm discharge.',
+            icon: 'info',
+            showCancelButton: true,
+            showDenyButton: true,
+            confirmButtonColor: '#dc3545',
+            denyButtonColor: '#0d6efd',
+            confirmButtonText: 'Discharge Anyway',
+            denyButtonText: 'Issue Refund First',
+            cancelButtonText: 'Cancel'
+        }).then((result) => {
+            if (result.isConfirmed) {
+                document.getElementById('dischargeForm').submit();
+            } else if (result.isDenied) {
+                document.getElementById('paymentsLedgerCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                fillSuggestedPayAmount(refundable, 'REFUND');
+            }
+        });
+        return;
+    }
+
     Swal.fire({
         title: 'Discharge Patient?',
-        text: "This will finalize the bill and free up the bed. Are you sure?",
-        icon: 'warning',
+        text: "All dues are settled. This will finalize the bill and free up the bed.",
+        icon: 'question',
         showCancelButton: true,
         confirmButtonColor: '#dc3545',
         cancelButtonColor: '#6c757d',
