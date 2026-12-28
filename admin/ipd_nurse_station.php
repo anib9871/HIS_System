@@ -4,6 +4,7 @@ $page_title = "Nurse Station (IPD)";
 require_once __DIR__ . '/../config/tenant_db.php';
 require_once __DIR__ . '/../config/alerts.php';
 require_once __DIR__ . '/../config/audit_helper.php';
+require_once __DIR__ . '/../config/ipd_billing_helper.php';
 
 if (session_status() === PHP_SESSION_NONE) session_start();
 // Use hospital local time (India) for form defaults and saved IPD event times.
@@ -416,9 +417,13 @@ input[type="datetime-local"], input[type="text"] { text-transform: none; }
                                     <div class="text-muted" style="font-size:9px;">INSURANCE / PROVIDER</div>
                                     <div class="fw-bold small"><?= htmlspecialchars($selected['insurance_name'] ?? 'CASH / BASE (NO INSURANCE)') ?></div>
                                 </div>
+                                <?php
+                                    $nurseFin = his_get_ipd_financial_summary($tenant_pdo, $org_id, $center_id, (int)$selected['ipd_id']);
+                                    $nurseNetPaid = (float)($nurseFin['net_paid'] ?? ($selected['advance_paid'] ?? 0));
+                                ?>
                                 <div class="col-6 col-lg-3">
-                                    <div class="text-muted" style="font-size:9px;">ADVANCE PAID</div>
-                                    <div class="fw-bold small">₹<?= number_format((float)($selected['advance_paid'] ?? 0), 2) ?></div>
+                                    <div class="text-muted" style="font-size:9px;">NET PAID (ADV + DEPOSITS)</div>
+                                    <div class="fw-bold small">₹<?= number_format($nurseNetPaid, 2) ?></div>
                                 </div>
                             </div>
                         </div>
