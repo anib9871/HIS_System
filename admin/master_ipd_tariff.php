@@ -4,11 +4,11 @@ if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
 
-$page_title = "IPD Charge & Tariff Master";
 require_once __DIR__ . '/../config/tenant_db.php';
-require_once __DIR__ . '/../config/alerts.php';
 require_once __DIR__ . '/../config/audit_helper.php';
 require_once __DIR__ . '/../config/ipd_billing_helper.php';
+
+$page_title = "IPD Service & Tariff Master";
 
 $org_id    = (int)($_SESSION['org_id'] ?? 1);
 $center_id = (int)($_SESSION['center_id'] ?? 1);
@@ -17,422 +17,498 @@ $user_id   = (int)($_SESSION['user_id'] ?? 1);
 try {
     his_ensure_ipd_financial_schema($tenant_pdo);
 } catch (Throwable $e) {
-    $err = $e->getMessage();
+    $_SESSION['swal_error'] = 'Schema setup warning: ' . $e->getMessage();
 }
 
 $chargeHeads = his_ipd_charge_heads();
 
-/* ==========================================================
-   POST ACTIONS: CHARGE ITEM MASTER & TARIFF MATRIX
-   ========================================================== */
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $action = (string)($_POST['tariff_action'] ?? '');
-
-    // 1. Load common IPD hospital charge presets cleanly
-    if ($action === 'load_presets') {
-        $presets = [
-            ['ROOM', 'BED RENT', 'day', 1500.00],
-            ['NURSING', 'NURSING CARE CHARGES', 'day', 500.00],
-            ['OXYGEN', 'OXYGEN (O2) CHARGES', 'hour', 150.00],
-            ['MONITOR', 'MULTIPARA MONITOR CHARGES', 'day', 800.00],
-            ['MONITOR', 'VENTILATOR CHARGES', 'day', 3500.00],
-            ['CONSUMABLES', 'DRESSING & CONSUMABLES', 'unit', 300.00],
-            ['PROCEDURE', 'NEBULIZATION', 'unit', 150.00],
-        ];
-        try {
-            $ins = $tenant_pdo->prepare("
-                INSERT IGNORE INTO ipd_charge_master (org_id, center_id, charge_head, charge_name, unit_label, default_rate, status, created_by)
-                VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-            ");
-            $added = 0;
-            foreach ($presets as [$head, $name, $unit, $rate]) {
-                $ins->execute([$org_id, $center_id, $head, $name, $unit, $rate, $user_id]);
-                if ($ins->rowCount() > 0) {
-                    $added++;
-                }
-            }
-            $_SESSION['swal_success'] = $added > 0
-                ? ($added . ' common IPD charge presets loaded.')
-                : 'All common presets are already present.';
-            header('Location: master_ipd_tariff.php');
+/* =========================================================
+   AJAX: QUICK ADD MODALS (Category, Service, Room Category)
+   ========================================================= */
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['ajax_action'])) {
+    header('Content-Type: application/json; charset=utf-8');
+    try {
+        if ($_POST['ajax_action'] === 'add_category') {
+            $name = strtoupper(trim((string)($_POST['category_name'] ?? '')));
+            $status = isset($_POST['status']) ? 1 : 0;
+            if ($name === '') throw new RuntimeException('Category Name is required.');
+            $stmt = $tenant_pdo->prepare("INSERT INTO master_categories (org_id, center_id, category_name, status) VALUES (?, ?, ?, ?)");
+            $stmt->execute([$org_id, $center_id, $name, $status]);
+            echo json_encode(['success' => true, 'id' => (int)$tenant_pdo->lastInsertId()]);
             exit;
-        } catch (Throwable $e) {
-            $err = 'Preset load failed: ' . $e->getMessage();
         }
+        if ($_POST['ajax_action'] === 'add_service') {
+            $name = strtoupper(trim((string)($_POST['service_name'] ?? '')));
+            $status = isset($_POST['status']) ? 1 : 0;
+            if ($name === '') throw new RuntimeException('Service Name is required.');
+            $stmt = $tenant_pdo->prepare("INSERT INTO master_doctor_services (org_id, center_id, service_name, status) VALUES (?, ?, ?, ?)");
+            $stmt->execute([$org_id, $center_id, $name, $status]);
+            echo json_encode(['success' => true, 'id' => (int)$tenant_pdo->lastInsertId()]);
+            exit;
+        }
+        if ($_POST['ajax_action'] === 'add_room_category') {
+            $name = strtoupper(trim((string)($_POST['room_category_name'] ?? '')));
+            $status = isset($_POST['status']) ? 1 : 0;
+            if ($name === '') throw new RuntimeException('Room Category Name is required.');
+            $stmt = $tenant_pdo->prepare("INSERT INTO master_room_categories (org_id, center_id, category_name, status) VALUES (?, ?, ?, ?)");
+            $stmt->execute([$org_id, $center_id, $name, $status]);
+            echo json_encode(['success' => true, 'id' => (int)$tenant_pdo->lastInsertId()]);
+            exit;
+        }
+        echo json_encode(['success' => false, 'error' => 'Invalid action.']);
+    } catch (Throwable $e) {
+        echo json_encode(['success' => false, 'error' => $e->getMessage()]);
     }
+    exit;
+}
 
-    // 2. Save / Update Charge Item
-    if ($action === 'save_charge_item') {
-        $editChargeId = (int)($_POST['edit_charge_id'] ?? 0);
-        $head         = strtoupper(trim((string)($_POST['charge_head'] ?? 'MANUAL')));
-        if (!isset($chargeHeads[$head])) {
-            $head = 'MANUAL';
-        }
-        $name         = strtoupper(trim((string)($_POST['charge_name'] ?? '')));
-        $unit         = strtolower(trim((string)($_POST['unit_label'] ?? 'day'))) ?: 'day';
-        $defaultRate  = max(0.0, round((float)($_POST['default_rate'] ?? 0), 2));
-        $status       = isset($_POST['charge_status']) ? 1 : 0;
+/* =========================================================
+   AJAX: FETCH LATEST TARIFF LIST / ALREADY MAPPED INSURANCES
+   ========================================================= */
+if (isset($_GET['ajax_tariffs'])) {
+    header('Content-Type: application/json; charset=utf-8');
+    try {
+        $serviceId = isset($_GET['service_id']) ? (int)$_GET['service_id'] : 0;
+        $roomCatId = isset($_GET['room_category_id']) ? (int)$_GET['room_category_id'] : 0;
+        $roomId    = isset($_GET['room_id']) ? (int)$_GET['room_id'] : 0;
+        $catId     = isset($_GET['category_id']) ? (int)$_GET['category_id'] : 0;
 
-        if ($name === '') {
-            $err = 'Charge Name is required.';
-        } else {
-            try {
-                if ($editChargeId > 0) {
-                    $tenant_pdo->prepare("
-                        UPDATE ipd_charge_master
-                        SET charge_head = ?, charge_name = ?, unit_label = ?, default_rate = ?, status = ?
-                        WHERE charge_id = ? AND org_id = ? AND center_id = ?
-                    ")->execute([$head, $name, $unit, $defaultRate, $status, $editChargeId, $org_id, $center_id]);
-                    $_SESSION['swal_success'] = 'IPD charge item updated successfully.';
+        if ($serviceId > 0 && $catId > 0) {
+            $usedStmt = $tenant_pdo->prepare("
+                SELECT insurance_id
+                FROM ipd_charge_tariff_master
+                WHERE org_id = ? AND center_id = ?
+                  AND service_id = ?
+                  AND COALESCE(room_category_id, 0) = ?
+                  AND COALESCE(room_id, 0) = ?
+                  AND category_id = ?
+            ");
+            $usedStmt->execute([$org_id, $center_id, $serviceId, $roomCatId, $roomId, $catId]);
+            $rows = $usedStmt->fetchAll(PDO::FETCH_COLUMN);
+
+            $usedIds = [];
+            $baseExists = false;
+            foreach ($rows as $insId) {
+                if ($insId === null || (int)$insId === 0) {
+                    $baseExists = true;
                 } else {
-                    $tenant_pdo->prepare("
-                        INSERT INTO ipd_charge_master (org_id, center_id, charge_head, charge_name, unit_label, default_rate, status, created_by)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ")->execute([$org_id, $center_id, $head, $name, $unit, $defaultRate, $status, $user_id]);
-                    $_SESSION['swal_success'] = 'IPD charge item added successfully.';
+                    $usedIds[] = (int)$insId;
                 }
-                header('Location: master_ipd_tariff.php');
-                exit;
-            } catch (Throwable $e) {
-                $err = 'Could not save charge item: ' . $e->getMessage();
             }
+            echo json_encode([
+                'success' => true,
+                'used_insurance_ids' => $usedIds,
+                'base_exists' => $baseExists,
+            ]);
+            exit;
         }
+
+        $stmt = $tenant_pdo->prepare("
+            SELECT t.*,
+                   s.service_name,
+                   rc.category_name AS room_category_name,
+                   r.room_no,
+                   c.category_name,
+                   i.insurance_name
+            FROM ipd_charge_tariff_master t
+            INNER JOIN master_doctor_services s ON s.id = t.service_id
+            LEFT JOIN master_room_categories rc ON rc.id = t.room_category_id
+            LEFT JOIN master_rooms r ON r.id = t.room_id
+            LEFT JOIN master_categories c ON c.id = t.category_id
+            LEFT JOIN insurance i ON i.id = t.insurance_id
+            WHERE t.org_id = ? AND t.center_id = ?
+            ORDER BY t.tariff_id DESC
+        ");
+        $stmt->execute([$org_id, $center_id]);
+        echo json_encode(['success' => true, 'rows' => $stmt->fetchAll(PDO::FETCH_ASSOC) ?: []]);
+    } catch (Throwable $e) {
+        echo json_encode(['success' => false, 'message' => $e->getMessage()]);
     }
+    exit;
+}
 
-    // 3. Save / Update Rate Tariff Rule (Ward / Patient Category / Insurance)
-    if ($action === 'save_tariff_rule') {
-        $editTariffId = (int)($_POST['edit_tariff_id'] ?? 0);
-        $chargeId     = (int)($_POST['charge_id'] ?? 0);
-        $roomCatId    = !empty($_POST['room_category_id']) ? (int)$_POST['room_category_id'] : null;
-        $catId        = !empty($_POST['category_id']) ? (int)$_POST['category_id'] : null;
-        $insId        = !empty($_POST['insurance_id']) ? (int)$_POST['insurance_id'] : null;
-        $rate         = max(0.0, round((float)($_POST['rate'] ?? 0), 2));
-        $status       = isset($_POST['tariff_status']) ? 1 : 0;
+/* =========================================================
+   AJAX: REFRESH ALL MASTER DROPDOWNS
+   ========================================================= */
+if (isset($_GET['ajax_masters'])) {
+    header('Content-Type: application/json; charset=utf-8');
+    try {
+        $srvs = $tenant_pdo->query("SELECT id, service_name FROM master_doctor_services WHERE org_id = $org_id AND status = 1 ORDER BY service_name")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        $rcSt = $tenant_pdo->prepare("SELECT id, category_name FROM master_room_categories WHERE org_id = ? AND (center_id = ? OR center_id = 0 OR center_id IS NULL) AND status = 1 ORDER BY category_name");
+        $rcSt->execute([$org_id, $center_id]);
+        $roomCats = $rcSt->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
-        if ($chargeId <= 0) {
-            $err = 'Please select an IPD Charge Item.';
-        } else {
-            try {
-                if ($editTariffId > 0) {
-                    $tenant_pdo->prepare("
-                        UPDATE ipd_charge_tariff_master
-                        SET charge_id = ?, room_category_id = ?, category_id = ?, insurance_id = ?, rate = ?, status = ?
-                        WHERE tariff_id = ? AND org_id = ? AND center_id = ?
-                    ")->execute([$chargeId, $roomCatId, $catId, $insId, $rate, $status, $editTariffId, $org_id, $center_id]);
-                    $_SESSION['swal_success'] = 'Tariff rate updated successfully.';
+        $rmSt = $tenant_pdo->prepare("SELECT id, category_id, room_no FROM master_rooms WHERE org_id = ? AND (center_id = ? OR center_id = 0 OR center_id IS NULL) AND status = 1 ORDER BY room_no");
+        $rmSt->execute([$org_id, $center_id]);
+        $rooms = $rmSt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+        $cats = $tenant_pdo->query("SELECT id, category_name FROM master_categories WHERE org_id = $org_id AND status = 1 ORDER BY category_name")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        $ins  = $tenant_pdo->query("SELECT id, category_id, insurance_name FROM insurance WHERE org_id = $org_id AND status = 1 AND insurance_name IS NOT NULL AND insurance_name != '' ORDER BY insurance_name")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+        echo json_encode([
+            'success' => true,
+            'services' => $srvs,
+            'room_categories' => $roomCats,
+            'rooms' => $rooms,
+            'categories' => $cats,
+            'insurances' => $ins,
+        ]);
+    } catch (Throwable $e) {
+        echo json_encode(['success' => false, 'message' => $e->getMessage()]);
+    }
+    exit;
+}
+
+/* =========================================================
+   1. SAVE / UPDATE IPD TARIFF
+   ========================================================= */
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action_ipd_tariff'])) {
+    $serviceId  = (int)($_POST['service_id'] ?? 0);
+    $chargeHead = strtoupper(trim((string)($_POST['charge_head'] ?? 'MANUAL')));
+    if (!isset($chargeHeads[$chargeHead])) {
+        $chargeHead = 'MANUAL';
+    }
+    $unitLabel  = strtolower(trim((string)($_POST['unit_label'] ?? 'day'))) ?: 'day';
+    $roomCatId  = !empty($_POST['room_category_id']) ? (int)$_POST['room_category_id'] : null;
+    $roomId     = !empty($_POST['room_id']) ? (int)$_POST['room_id'] : null;
+    $categoryId = (int)($_POST['category_id'] ?? 0);
+    $rate       = max(0.0, round((float)($_POST['rate'] ?? 0), 2));
+    $status     = isset($_POST['status']) ? 1 : 0;
+    $editId     = (int)($_POST['edit_id'] ?? 0);
+    $insuranceIds = $_POST['insurance_ids'] ?? [];
+    if (!is_array($insuranceIds)) {
+        $insuranceIds = [];
+    }
+    $insuranceIds = array_values(array_filter(array_map('intval', $insuranceIds), static fn($id) => $id > 0));
+
+    if ($serviceId <= 0 || $categoryId <= 0) {
+        $_SESSION['swal_error'] = 'Service and Category are mandatory!';
+    } else {
+        try {
+            if ($editId > 0) {
+                $insId = !empty($insuranceIds) ? (int)$insuranceIds[0] : null;
+                $tenant_pdo->prepare("
+                    UPDATE ipd_charge_tariff_master
+                    SET service_id = ?, charge_head = ?, unit_label = ?,
+                        room_category_id = ?, room_id = ?, category_id = ?, insurance_id = ?,
+                        rate = ?, status = ?
+                    WHERE tariff_id = ? AND org_id = ? AND center_id = ?
+                ")->execute([
+                    $serviceId, $chargeHead, $unitLabel,
+                    $roomCatId, $roomId, $categoryId, $insId,
+                    $rate, $status, $editId, $org_id, $center_id
+                ]);
+                $_SESSION['swal_success'] = 'IPD Tariff updated successfully.';
+            } else {
+                $insStmt = $tenant_pdo->prepare("
+                    INSERT INTO ipd_charge_tariff_master
+                        (org_id, center_id, service_id, charge_head, unit_label, room_category_id, room_id, category_id, insurance_id, rate, status, created_by)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ");
+                if (empty($insuranceIds)) {
+                    $insStmt->execute([
+                        $org_id, $center_id, $serviceId, $chargeHead, $unitLabel,
+                        $roomCatId, $roomId, $categoryId, null, $rate, $status, $user_id
+                    ]);
                 } else {
-                    $dup = $tenant_pdo->prepare("
-                        SELECT tariff_id FROM ipd_charge_tariff_master
-                        WHERE org_id = ? AND center_id = ? AND charge_id = ?
-                          AND COALESCE(room_category_id, 0) = ?
-                          AND COALESCE(category_id, 0) = ?
-                          AND COALESCE(insurance_id, 0) = ?
-                        LIMIT 1
-                    ");
-                    $dup->execute([$org_id, $center_id, $chargeId, (int)($roomCatId ?? 0), (int)($catId ?? 0), (int)($insId ?? 0)]);
-                    $existingId = (int)$dup->fetchColumn();
-                    if ($existingId > 0) {
-                        $tenant_pdo->prepare("UPDATE ipd_charge_tariff_master SET rate = ?, status = ? WHERE tariff_id = ?")
-                            ->execute([$rate, $status, $existingId]);
-                        $_SESSION['swal_success'] = 'Existing matching tariff rate updated.';
-                    } else {
-                        $tenant_pdo->prepare("
-                            INSERT INTO ipd_charge_tariff_master (org_id, center_id, charge_id, room_category_id, category_id, insurance_id, rate, status, created_by)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ")->execute([$org_id, $center_id, $chargeId, $roomCatId, $catId, $insId, $rate, $status, $user_id]);
-                        $_SESSION['swal_success'] = 'Tariff rate added successfully.';
+                    foreach ($insuranceIds as $insId) {
+                        $insStmt->execute([
+                            $org_id, $center_id, $serviceId, $chargeHead, $unitLabel,
+                            $roomCatId, $roomId, $categoryId, $insId, $rate, $status, $user_id
+                        ]);
                     }
                 }
-                header('Location: master_ipd_tariff.php');
-                exit;
-            } catch (Throwable $e) {
-                $err = 'Could not save tariff rule: ' . $e->getMessage();
+                $_SESSION['swal_success'] = 'IPD Tariff rate(s) added successfully.';
             }
-        }
-    }
-
-    // 4. Delete Tariff Rule
-    if ($action === 'delete_tariff_rule') {
-        $tid = (int)($_POST['tariff_id'] ?? 0);
-        try {
-            $tenant_pdo->prepare("DELETE FROM ipd_charge_tariff_master WHERE tariff_id = ? AND org_id = ? AND center_id = ?")
-                ->execute([$tid, $org_id, $center_id]);
-            $_SESSION['swal_success'] = 'Tariff rule deleted.';
             header('Location: master_ipd_tariff.php');
             exit;
         } catch (Throwable $e) {
-            $err = 'Delete failed: ' . $e->getMessage();
+            $_SESSION['swal_error'] = 'Database Error: ' . $e->getMessage();
         }
     }
 }
 
-/* ==========================================================
-   FETCH DROPDOWNS & LISTS
-   ========================================================== */
-$chargeItems = [];
-try {
-    $st = $tenant_pdo->prepare("SELECT * FROM ipd_charge_master WHERE org_id = ? AND center_id = ? ORDER BY charge_head ASC, charge_name ASC");
-    $st->execute([$org_id, $center_id]);
-    $chargeItems = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
-} catch (Throwable $e) {}
+/* =========================================================
+   2. STATUS TOGGLE & DELETE
+   ========================================================= */
+if (isset($_GET['toggle_status'])) {
+    $tid = (int)$_GET['toggle_status'];
+    $newSt = ((int)($_GET['st'] ?? 1) === 1) ? 0 : 1;
+    $tenant_pdo->prepare("UPDATE ipd_charge_tariff_master SET status = ? WHERE tariff_id = ? AND org_id = ? AND center_id = ?")
+        ->execute([$newSt, $tid, $org_id, $center_id]);
+    $_SESSION['swal_success'] = 'Tariff status updated successfully.';
+    header('Location: master_ipd_tariff.php');
+    exit;
+}
 
-$roomCategories = [];
-try {
-    $st = $tenant_pdo->prepare("SELECT id, category_name FROM master_room_categories WHERE org_id = ? AND status = 1 ORDER BY category_name ASC");
-    $st->execute([$org_id]);
-    $roomCategories = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
-} catch (Throwable $e) {}
+if (isset($_GET['delete_id'])) {
+    $did = (int)$_GET['delete_id'];
+    $tenant_pdo->prepare("DELETE FROM ipd_charge_tariff_master WHERE tariff_id = ? AND org_id = ? AND center_id = ?")
+        ->execute([$did, $org_id, $center_id]);
+    $_SESSION['swal_success'] = 'Tariff rule deleted.';
+    header('Location: master_ipd_tariff.php');
+    exit;
+}
 
-$patientCategories = [];
-try {
-    $st = $tenant_pdo->prepare("SELECT id, category_name FROM master_categories WHERE org_id = ? AND status = 1 ORDER BY category_name ASC");
-    $st->execute([$org_id]);
-    $patientCategories = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
-} catch (Throwable $e) {}
+/* =========================================================
+   3. FETCH DROPDOWNS & TARIFF LIST
+   ========================================================= */
+$services = $tenant_pdo->query("SELECT id, service_name FROM master_doctor_services WHERE org_id = $org_id AND status = 1 ORDER BY service_name")->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
-$insurances = [];
-try {
-    $st = $tenant_pdo->prepare("SELECT id, insurance_name, category_id FROM insurance WHERE org_id = ? AND status = 1 ORDER BY insurance_name ASC");
-    $st->execute([$org_id]);
-    $insurances = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
-} catch (Throwable $e) {}
+$rcStmt = $tenant_pdo->prepare("SELECT id, category_name FROM master_room_categories WHERE org_id = ? AND (center_id = ? OR center_id = 0 OR center_id IS NULL) AND status = 1 ORDER BY category_name");
+$rcStmt->execute([$org_id, $center_id]);
+$room_categories = $rcStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
-$tariffs = [];
-try {
-    $st = $tenant_pdo->prepare("
-        SELECT t.*, m.charge_head, m.charge_name, m.unit_label,
-               rc.category_name AS room_cat_name,
-               pc.category_name AS patient_cat_name,
-               ins.insurance_name
-        FROM ipd_charge_tariff_master t
-        JOIN ipd_charge_master m ON m.charge_id = t.charge_id
-        LEFT JOIN master_room_categories rc ON rc.id = t.room_category_id
-        LEFT JOIN master_categories pc ON pc.id = t.category_id
-        LEFT JOIN insurance ins ON ins.id = t.insurance_id
-        WHERE t.org_id = ? AND t.center_id = ?
-        ORDER BY m.charge_head ASC, m.charge_name ASC, t.tariff_id DESC
-    ");
-    $st->execute([$org_id, $center_id]);
-    $tariffs = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
-} catch (Throwable $e) {}
+$rmStmt = $tenant_pdo->prepare("SELECT id, category_id, room_no FROM master_rooms WHERE org_id = ? AND (center_id = ? OR center_id = 0 OR center_id IS NULL) AND status = 1 ORDER BY room_no");
+$rmStmt->execute([$org_id, $center_id]);
+$rooms = $rmStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+$categories = $tenant_pdo->query("SELECT id, category_name FROM master_categories WHERE org_id = $org_id AND status = 1 ORDER BY category_name")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+$insurances = $tenant_pdo->query("SELECT id, category_id, insurance_name FROM insurance WHERE org_id = $org_id AND status = 1 AND insurance_name IS NOT NULL AND insurance_name != '' ORDER BY insurance_name")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+$tStmt = $tenant_pdo->prepare("
+    SELECT t.*,
+           s.service_name,
+           rc.category_name AS room_category_name,
+           r.room_no,
+           c.category_name,
+           i.insurance_name
+    FROM ipd_charge_tariff_master t
+    INNER JOIN master_doctor_services s ON s.id = t.service_id
+    LEFT JOIN master_room_categories rc ON rc.id = t.room_category_id
+    LEFT JOIN master_rooms r ON r.id = t.room_id
+    LEFT JOIN master_categories c ON c.id = t.category_id
+    LEFT JOIN insurance i ON i.id = t.insurance_id
+    WHERE t.org_id = ? AND t.center_id = ?
+    ORDER BY t.tariff_id DESC
+");
+$tStmt->execute([$org_id, $center_id]);
+$tariff_list = $tStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
 require_once __DIR__ . '/layout_header.php';
 ?>
 
-<style>
-body, .card, .form-control, .form-select, .btn, .badge, th, td, label { text-transform: uppercase; }
-input[type="number"], .keep-case { text-transform: none !important; }
-.compact-input { min-height: 30px; font-size: 11.5px; }
-</style>
-
-<div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
-    <div>
-        <h5 class="fw-bold text-dark mb-0"><i class="bi bi-hospital-fill text-primary me-2"></i>IPD CHARGE &amp; TARIFF MASTER</h5>
-        <div class="small text-muted keep-case">Configure Bed Rent, Nursing, Oxygen (O2), Monitor, Ventilator &amp; Ward/Category/Insurance tariff rates for automatic IPD billing.</div>
-    </div>
-    <form method="POST" class="m-0">
-        <input type="hidden" name="tariff_action" value="load_presets">
-        <button type="submit" class="btn btn-sm btn-outline-primary fw-bold">
-            <i class="bi bi-lightning-charge me-1"></i> LOAD COMMON PRESETS
-        </button>
-    </form>
-</div>
+<script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
 
 <div class="row g-3">
-    <!-- LEFT: CHARGE CATALOG -->
-    <div class="col-lg-5">
-        <div class="card border-0 shadow-sm mb-3">
+    <!-- TOP : ADD / EDIT IPD TARIFF FORM (Doctor Tariff Master Layout) -->
+    <div class="col-12">
+        <div class="card border shadow-sm">
             <div class="card-header bg-white py-2 px-3 border-bottom d-flex justify-content-between align-items-center">
-                <span class="fw-bold small text-dark" id="chargeFormTitle"><i class="bi bi-tag text-primary me-1"></i> ADD IPD CHARGE ITEM</span>
-                <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2" style="font-size:10px;" onclick="resetChargeForm()">RESET</button>
+                <span class="fw-bold small text-dark" id="formTitle">
+                    <i class="bi bi-hospital text-primary me-1"></i>
+                    Add IPD Service Tariff (Bed, Nursing, Oxygen, Procedures)
+                </span>
+                <a href="master_doctor_services.php" class="btn btn-outline-secondary btn-sm py-0 px-2" style="font-size:11px;">
+                    <i class="bi bi-gear me-1"></i> Manage Services Master
+                </a>
             </div>
+
             <div class="card-body p-3">
-                <form method="POST">
-                    <input type="hidden" name="tariff_action" value="save_charge_item">
-                    <input type="hidden" name="edit_charge_id" id="edit_charge_id" value="0">
-                    <div class="row g-2">
-                        <div class="col-md-5">
-                            <label class="form-label small fw-bold mb-1">CHARGE HEAD *</label>
-                            <select name="charge_head" id="cm_head" class="form-select compact-input" required>
+                <form method="POST" action="" id="ipdTariffForm">
+                    <input type="hidden" name="action_ipd_tariff" value="1">
+                    <input type="hidden" name="edit_id" id="edit_id" value="0">
+
+                    <div class="row g-3 align-items-end">
+                        <!-- Service (from master_doctor_services) -->
+                        <div class="col-lg-3 col-md-6">
+                            <label class="form-label small fw-semibold text-secondary mb-1">Select Service *</label>
+                            <div class="input-group input-group-sm">
+                                <select name="service_id" id="service_id" class="form-select" required autofocus onchange="onServiceOrScopeChange()">
+                                    <option value="">-- Choose Service --</option>
+                                    <?php foreach ($services as $srv): ?>
+                                        <option value="<?= (int)$srv['id'] ?>"><?= htmlspecialchars($srv['service_name']) ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                                <button type="button" class="btn btn-outline-primary px-2" data-bs-toggle="modal" data-bs-target="#addSrvModal" title="Add New Service">
+                                    <i class="bi bi-plus-lg"></i>
+                                </button>
+                                <button type="button" class="btn btn-outline-secondary px-2" onclick="refreshDropdownMasters()" title="Refresh Dropdowns">
+                                    <i class="bi bi-arrow-clockwise"></i>
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- Charge Head & Unit -->
+                        <div class="col-lg-2 col-md-4">
+                            <label class="form-label small fw-semibold text-secondary mb-1">Charge Head *</label>
+                            <select name="charge_head" id="charge_head" class="form-select form-select-sm" required onchange="onChargeHeadChange()">
                                 <?php foreach ($chargeHeads as $hk => $hl): ?>
-                                    <option value="<?= htmlspecialchars($hk) ?>"><?= htmlspecialchars($hl) ?></option>
+                                    <option value="<?= htmlspecialchars($hk) ?>" <?= $hk === 'MANUAL' ? 'selected' : '' ?>><?= htmlspecialchars($hl) ?></option>
                                 <?php endforeach; ?>
                             </select>
                         </div>
-                        <div class="col-md-7">
-                            <label class="form-label small fw-bold mb-1">CHARGE NAME *</label>
-                            <input type="text" name="charge_name" id="cm_name" class="form-control compact-input" placeholder="E.G. OXYGEN (O2) CHARGES" required>
+
+                        <div class="col-lg-1 col-md-2">
+                            <label class="form-label small fw-semibold text-secondary mb-1">Unit *</label>
+                            <input type="text" list="ipdUnitPresets" name="unit_label" id="unit_label" class="form-control form-control-sm" value="day" required>
+                            <datalist id="ipdUnitPresets">
+                                <option value="day"></option>
+                                <option value="hour"></option>
+                                <option value="shift"></option>
+                                <option value="visit"></option>
+                                <option value="unit"></option>
+                            </datalist>
                         </div>
-                        <div class="col-md-4">
-                            <label class="form-label small fw-bold mb-1">UNIT LABEL *</label>
-                            <input type="text" name="unit_label" id="cm_unit" class="form-control compact-input keep-case" value="day" placeholder="day / hour / unit" required>
-                        </div>
-                        <div class="col-md-5">
-                            <label class="form-label small fw-bold mb-1">DEFAULT RATE (₹) *</label>
-                            <input type="number" name="default_rate" id="cm_rate" class="form-control compact-input fw-bold" min="0" step="0.01" value="0.00" required>
-                        </div>
-                        <div class="col-md-3 d-flex align-items-end">
-                            <div class="form-check form-switch mb-1">
-                                <input class="form-check-input" type="checkbox" name="charge_status" id="cm_status" checked>
-                                <label class="form-check-label small fw-bold" for="cm_status">ACTIVE</label>
+
+                        <!-- Room-Wise Option B Toggle -->
+                        <div class="col-lg-2 col-md-3 d-flex align-items-center mb-1">
+                            <div class="form-check form-switch m-0">
+                                <input class="form-check-input" type="checkbox" id="room_wise_toggle" onchange="onRoomWiseToggle(this.checked)">
+                                <label class="form-check-label small fw-semibold text-secondary" for="room_wise_toggle">Room-Wise Rate</label>
                             </div>
                         </div>
-                        <div class="col-12 mt-2">
-                            <button type="submit" class="btn btn-primary btn-sm w-100 fw-bold" id="cm_submit_btn">SAVE CHARGE ITEM</button>
+
+                        <!-- Room Category (from master_room_categories - Option B auto-hidden unless Room-Wise enabled) -->
+                        <div class="col-lg-3 col-md-6" id="room_category_col" style="display:none;">
+                            <label class="form-label small fw-semibold text-secondary mb-1">Room Category (Facility Master)</label>
+                            <div class="input-group input-group-sm">
+                                <select name="room_category_id" id="room_category_id" class="form-select" onchange="onRoomCategoryChange()">
+                                    <option value="">-- All Room Categories --</option>
+                                    <?php foreach ($room_categories as $rc): ?>
+                                        <option value="<?= (int)$rc['id'] ?>"><?= htmlspecialchars($rc['category_name']) ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                                <button type="button" class="btn btn-outline-primary px-2" data-bs-toggle="modal" data-bs-target="#addRoomCatModal" title="Add New Room Category">
+                                    <i class="bi bi-plus-lg"></i>
+                                </button>
+                                <button type="button" class="btn btn-outline-secondary px-2" onclick="refreshDropdownMasters()" title="Refresh Dropdowns">
+                                    <i class="bi bi-arrow-clockwise"></i>
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- Specific Room (from master_rooms - Option B auto-hidden unless Room-Wise enabled) -->
+                        <div class="col-lg-3 col-md-6" id="room_col" style="display:none;">
+                            <label class="form-label small fw-semibold text-secondary mb-1">Specific Room (Optional)</label>
+                            <select name="room_id" id="room_id" class="form-select form-select-sm" onchange="onCategoryChange()">
+                                <option value="">-- All Rooms in Category --</option>
+                                <?php foreach ($rooms as $rm): ?>
+                                    <option value="<?= (int)$rm['id'] ?>" data-cat="<?= (int)$rm['category_id'] ?>"><?= htmlspecialchars($rm['room_no']) ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                        </div>
+
+                        <!-- Patient Category -->
+                        <div class="col-lg-3 col-md-6">
+                            <label class="form-label small fw-semibold text-secondary mb-1">Select Category *</label>
+                            <div class="input-group input-group-sm">
+                                <select name="category_id" id="category_id" class="form-select" required onchange="onCategoryChange()">
+                                    <option value="">-- Choose Category --</option>
+                                    <?php foreach ($categories as $cat): ?>
+                                        <option value="<?= (int)$cat['id'] ?>"><?= htmlspecialchars($cat['category_name']) ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                                <button type="button" class="btn btn-outline-primary px-2" data-bs-toggle="modal" data-bs-target="#addCatModal" title="Add New Category">
+                                    <i class="bi bi-plus-lg"></i>
+                                </button>
+                                <button type="button" class="btn btn-outline-secondary px-2" onclick="refreshDropdownMasters()" title="Refresh Dropdowns">
+                                    <i class="bi bi-arrow-clockwise"></i>
+                                </button>
+                            </div>
+                        </div>
+
+                        <!-- Rate -->
+                        <div class="col-lg-2 col-md-4">
+                            <label class="form-label small fw-semibold text-secondary mb-1">Tariff Rate (₹) *</label>
+                            <input type="number" step="0.01" min="0" name="rate" id="rate" class="form-control form-control-sm" placeholder="0.00" required>
+                        </div>
+
+                        <!-- Status -->
+                        <div class="col-lg-2 col-md-2 d-flex align-items-center mb-1">
+                            <div class="form-check form-switch m-0">
+                                <input class="form-check-input" type="checkbox" name="status" id="status" checked>
+                                <label class="form-check-label small fw-semibold text-secondary" for="status">Active</label>
+                            </div>
+                        </div>
+
+                        <!-- Insurance Mappings Block (Filtered Strictly by Selected Category) -->
+                        <div class="col-12 mt-3">
+                            <div class="p-2 border rounded bg-light" id="insurance_container" style="display:none; max-height:200px; overflow-y:auto;">
+                                <span class="d-block small fw-bold text-dark mb-2 border-bottom pb-1">
+                                    Map Insurances / Providers (Selected Category Only)
+                                </span>
+                                <div id="insurance_list" class="row g-2"></div>
+                            </div>
                         </div>
                     </div>
-                </form>
-            </div>
-        </div>
 
-        <div class="card border-0 shadow-sm">
-            <div class="card-header bg-white py-2 px-3 border-bottom d-flex justify-content-between align-items-center">
-                <span class="fw-bold small text-dark"><i class="bi bi-list-ul text-primary me-1"></i> CHARGE ITEMS CATALOG</span>
-                <span class="badge bg-light text-secondary border"><?= count($chargeItems) ?> Items</span>
-            </div>
-            <div class="card-body p-0">
-                <div class="table-responsive" style="max-height:360px; overflow-y:auto;">
-                    <table class="table table-sm table-hover align-middle mb-0" style="font-size:11px;">
-                        <thead class="table-light">
-                            <tr>
-                                <th class="ps-3">Charge Item</th>
-                                <th>Unit</th>
-                                <th class="text-end">Default (₹)</th>
-                                <th class="text-center">Action</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <?php if (empty($chargeItems)): ?>
-                                <tr><td colspan="4" class="text-center text-muted py-4">NO CHARGE ITEMS YET. CLICK "LOAD COMMON PRESETS" OR ADD ONE ABOVE.</td></tr>
-                            <?php else: ?>
-                                <?php foreach ($chargeItems as $ci): ?>
-                                    <tr class="<?= (int)$ci['status'] === 0 ? 'table-secondary text-muted' : '' ?>">
-                                        <td class="ps-3">
-                                            <div class="fw-bold text-dark"><?= htmlspecialchars($ci['charge_name']) ?></div>
-                                            <span class="badge bg-info-subtle text-info border" style="font-size:9px;"><?= htmlspecialchars($ci['charge_head']) ?></span>
-                                            <?php if ((int)$ci['status'] === 0): ?><span class="badge bg-danger ms-1" style="font-size:9px;">INACTIVE</span><?php endif; ?>
-                                        </td>
-                                        <td class="keep-case"><?= htmlspecialchars($ci['unit_label']) ?></td>
-                                        <td class="text-end fw-bold">₹<?= number_format((float)$ci['default_rate'], 2) ?></td>
-                                        <td class="text-center">
-                                            <button type="button" class="btn btn-sm btn-outline-warning py-0 px-2" onclick='editChargeItem(<?= json_encode($ci) ?>)'><i class="bi bi-pencil"></i></button>
-                                        </td>
-                                    </tr>
-                                <?php endforeach; ?>
-                            <?php endif; ?>
-                        </tbody>
-                    </table>
-                </div>
+                    <!-- Buttons -->
+                    <div class="d-flex justify-content-end gap-2 pt-3 mt-3 border-top">
+                        <button type="reset" class="btn btn-light btn-sm border px-4" onclick="resetForm()">Reset</button>
+                        <button type="submit" class="btn btn-primary btn-sm px-4 fw-semibold" id="btnSubmit">Save Tariff</button>
+                    </div>
+                </form>
             </div>
         </div>
     </div>
 
-    <!-- RIGHT: WARD / CATEGORY / INSURANCE TARIFF RULES -->
-    <div class="col-lg-7">
-        <div class="card border-0 shadow-sm mb-3">
+    <!-- BOTTOM : TARIFF LIST -->
+    <div class="col-12">
+        <div class="card border shadow-sm">
             <div class="card-header bg-white py-2 px-3 border-bottom d-flex justify-content-between align-items-center">
-                <span class="fw-bold small text-dark" id="tariffFormTitle"><i class="bi bi-currency-rupee text-success me-1"></i> ASSIGN WARD / CATEGORY / INSURANCE TARIFF RATE</span>
-                <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2" style="font-size:10px;" onclick="resetTariffForm()">RESET</button>
+                <span class="fw-bold small text-dark">
+                    <i class="bi bi-list-columns text-primary me-1"></i> IPD Tariff List
+                </span>
+                <input type="text" id="searchInput" class="form-control form-control-sm" style="max-width:320px;" placeholder="Search service, room category, insurance...">
             </div>
-            <div class="card-body p-3">
-                <form method="POST">
-                    <input type="hidden" name="tariff_action" value="save_tariff_rule">
-                    <input type="hidden" name="edit_tariff_id" id="edit_tariff_id" value="0">
-                    <div class="row g-2 align-items-end">
-                        <div class="col-md-4">
-                            <label class="form-label small fw-bold mb-1">CHARGE ITEM *</label>
-                            <select name="charge_id" id="tm_charge_id" class="form-select compact-input" required>
-                                <option value="">-- SELECT CHARGE --</option>
-                                <?php foreach ($chargeItems as $ci): if ((int)$ci['status'] !== 1) continue; ?>
-                                    <option value="<?= (int)$ci['charge_id'] ?>"><?= htmlspecialchars($ci['charge_name'] . ' (' . $ci['charge_head'] . ')') ?></option>
-                                <?php endforeach; ?>
-                            </select>
-                        </div>
-                        <div class="col-md-4">
-                            <label class="form-label small fw-bold mb-1">WARD / ROOM CATEGORY</label>
-                            <select name="room_category_id" id="tm_room_cat_id" class="form-select compact-input">
-                                <option value="">-- ALL WARDS / ROOMS --</option>
-                                <?php foreach ($roomCategories as $rc): ?>
-                                    <option value="<?= (int)$rc['id'] ?>"><?= htmlspecialchars($rc['category_name']) ?></option>
-                                <?php endforeach; ?>
-                            </select>
-                        </div>
-                        <div class="col-md-4">
-                            <label class="form-label small fw-bold mb-1">PATIENT CATEGORY</label>
-                            <select name="category_id" id="tm_cat_id" class="form-select compact-input">
-                                <option value="">-- ALL CATEGORIES --</option>
-                                <?php foreach ($patientCategories as $pc): ?>
-                                    <option value="<?= (int)$pc['id'] ?>"><?= htmlspecialchars($pc['category_name']) ?></option>
-                                <?php endforeach; ?>
-                            </select>
-                        </div>
-                        <div class="col-md-5">
-                            <label class="form-label small fw-bold mb-1">INSURANCE / TPA (OPTIONAL)</label>
-                            <select name="insurance_id" id="tm_ins_id" class="form-select compact-input">
-                                <option value="">-- ALL / CASH / SELF-PAY --</option>
-                                <?php foreach ($insurances as $ins): ?>
-                                    <option value="<?= (int)$ins['id'] ?>"><?= htmlspecialchars($ins['insurance_name']) ?></option>
-                                <?php endforeach; ?>
-                            </select>
-                        </div>
-                        <div class="col-md-3">
-                            <label class="form-label small fw-bold mb-1">RATE (₹) *</label>
-                            <input type="number" name="rate" id="tm_rate" class="form-control compact-input fw-bold text-success" min="0" step="0.01" value="0.00" required>
-                        </div>
-                        <div class="col-md-2">
-                            <div class="form-check form-switch mb-1">
-                                <input class="form-check-input" type="checkbox" name="tariff_status" id="tm_status" checked>
-                                <label class="form-check-label small fw-bold" for="tm_status">ACTIVE</label>
-                            </div>
-                        </div>
-                        <div class="col-md-2">
-                            <button type="submit" class="btn btn-success btn-sm w-100 fw-bold" id="tm_submit_btn">SAVE</button>
-                        </div>
-                    </div>
-                </form>
-            </div>
-        </div>
 
-        <div class="card border-0 shadow-sm">
-            <div class="card-header bg-white py-2 px-3 border-bottom d-flex justify-content-between align-items-center gap-2">
-                <span class="fw-bold small text-dark"><i class="bi bi-table text-success me-1"></i> CONFIGURED TARIFF RATES</span>
-                <input type="text" id="tariffSearch" class="form-control form-control-sm w-50 compact-input" placeholder="SEARCH CHARGE / WARD / INSURANCE...">
-            </div>
             <div class="card-body p-0">
-                <div class="table-responsive" style="max-height:430px; overflow-y:auto;">
-                    <table class="table table-sm table-hover align-middle mb-0" style="font-size:11px;" id="tariffTable">
+                <div class="table-responsive">
+                    <table class="table table-hover align-middle mb-0 small" id="tariffTable">
                         <thead class="table-light">
                             <tr>
-                                <th class="ps-3">Charge Item</th>
-                                <th>Ward / Room Type</th>
-                                <th>Category / Insurance</th>
-                                <th class="text-end">Rate (₹)</th>
-                                <th class="text-center">Actions</th>
+                                <th class="ps-3" style="width:60px;">#</th>
+                                <th>Service</th>
+                                <th>Head / Unit</th>
+                                <th>Room Category / Room</th>
+                                <th>Category</th>
+                                <th>Insurance</th>
+                                <th style="width:120px;">Rate (₹)</th>
+                                <th style="width:100px;">Status</th>
+                                <th class="text-end pe-3" style="width:100px;">Action</th>
                             </tr>
                         </thead>
-                        <tbody>
-                            <?php if (empty($tariffs)): ?>
-                                <tr><td colspan="5" class="text-center text-muted py-4">NO CUSTOM WARD/INSURANCE TARIFFS CONFIGURED. DEFAULT RATES WILL APPLY.</td></tr>
+                        <tbody id="tariffTableBody">
+                            <?php if (empty($tariff_list)): ?>
+                                <tr>
+                                    <td colspan="9" class="text-center py-4 text-muted">No IPD tariffs mapped yet.</td>
+                                </tr>
                             <?php else: ?>
-                                <?php foreach ($tariffs as $t): ?>
-                                    <tr class="<?= (int)$t['status'] === 0 ? 'table-secondary text-muted' : '' ?>">
-                                        <td class="ps-3">
-                                            <div class="fw-bold"><?= htmlspecialchars($t['charge_name']) ?></div>
-                                            <span class="badge bg-light text-secondary border" style="font-size:9px;"><?= htmlspecialchars($t['charge_head']) ?> / <?= htmlspecialchars($t['unit_label']) ?></span>
-                                        </td>
-                                        <td><?= !empty($t['room_cat_name']) ? '<span class="badge bg-primary-subtle text-primary">' . htmlspecialchars($t['room_cat_name']) . '</span>' : '<span class="text-muted">ALL WARDS</span>' ?></td>
+                                <?php foreach ($tariff_list as $row): ?>
+                                    <?php $is_act = ((int)$row['status'] === 1); ?>
+                                    <tr>
+                                        <td class="ps-3 font-monospace">#<?= (int)$row['tariff_id'] ?></td>
+                                        <td><div class="fw-bold text-dark"><?= htmlspecialchars($row['service_name']) ?></div></td>
                                         <td>
-                                            <div><?= htmlspecialchars($t['patient_cat_name'] ?? 'ALL CATEGORIES') ?></div>
-                                            <small class="text-info"><?= htmlspecialchars($t['insurance_name'] ?? 'CASH / ALL INSURANCES') ?></small>
+                                            <span class="badge bg-info-subtle text-dark border"><?= htmlspecialchars($row['charge_head'] ?? 'MANUAL') ?></span>
+                                            <small class="text-muted ms-1">/ <?= htmlspecialchars($row['unit_label'] ?? 'day') ?></small>
                                         </td>
-                                        <td class="text-end fw-bold text-success">₹<?= number_format((float)$t['rate'], 2) ?></td>
-                                        <td class="text-center text-nowrap">
-                                            <button type="button" class="btn btn-sm btn-outline-warning py-0 px-1" onclick='editTariffRule(<?= json_encode($t) ?>)' title="Edit"><i class="bi bi-pencil"></i></button>
-                                            <form method="POST" class="d-inline" onsubmit="return confirm('Delete this tariff rule?');">
-                                                <input type="hidden" name="tariff_action" value="delete_tariff_rule">
-                                                <input type="hidden" name="tariff_id" value="<?= (int)$t['tariff_id'] ?>">
-                                                <button type="submit" class="btn btn-sm btn-outline-danger py-0 px-1" title="Delete"><i class="bi bi-trash"></i></button>
-                                            </form>
+                                        <td>
+                                            <?php if (!empty($row['room_category_name']) || !empty($row['room_no'])): ?>
+                                                <span class="badge bg-secondary-subtle text-dark border">
+                                                    <?= htmlspecialchars($row['room_category_name'] ?: 'All Categories') ?>
+                                                    <?= !empty($row['room_no']) ? ' (' . htmlspecialchars($row['room_no']) . ')' : '' ?>
+                                                </span>
+                                            <?php else: ?>
+                                                <small class="text-muted">All Wards / Rooms</small>
+                                            <?php endif; ?>
+                                        </td>
+                                        <td><div class="fw-semibold text-primary"><?= htmlspecialchars($row['category_name'] ?? 'All') ?></div></td>
+                                        <td><small class="text-muted"><?= !empty($row['insurance_name']) ? htmlspecialchars($row['insurance_name']) : 'Base Category' ?></small></td>
+                                        <td class="fw-bold text-success">₹<?= number_format((float)$row['rate'], 2) ?></td>
+                                        <td>
+                                            <a href="javascript:void(0);" onclick="confirmToggle(<?= (int)$row['tariff_id'] ?>, <?= $is_act ? 1 : 0 ?>)" class="badge text-decoration-none <?= $is_act ? 'bg-success-subtle text-success border border-success' : 'bg-danger-subtle text-danger border border-danger' ?>">
+                                                <?= $is_act ? 'Active' : 'Inactive' ?>
+                                            </a>
+                                        </td>
+                                        <td class="text-end pe-3 text-nowrap">
+                                            <button type="button" class="btn btn-outline-primary btn-sm py-0 px-2" onclick="editRowFromJson(this); return false;" data-row='<?= htmlspecialchars(json_encode($row, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP), ENT_QUOTES, "UTF-8") ?>' title="Edit">
+                                                <i class="bi bi-pencil"></i>
+                                            </button>
+                                            <button type="button" class="btn btn-outline-danger btn-sm py-0 px-2" onclick="confirmDelete(<?= (int)$row['tariff_id'] ?>)" title="Delete">
+                                                <i class="bi bi-trash"></i>
+                                            </button>
                                         </td>
                                     </tr>
                                 <?php endforeach; ?>
@@ -445,70 +521,418 @@ input[type="number"], .keep-case { text-transform: none !important; }
     </div>
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
+<!-- AJAX QUICK ADD MODALS -->
+<div class="modal fade" id="addCatModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-sm modal-dialog-centered">
+        <div class="modal-content shadow">
+            <div class="modal-header bg-light py-2 px-3 border-bottom">
+                <h6 class="modal-title fw-bold text-primary"><i class="bi bi-tags"></i> Add Category</h6>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <form onsubmit="submitAjaxForm(event, 'add_category')">
+                <div class="modal-body p-3">
+                    <div class="mb-3">
+                        <label class="form-label small text-secondary fw-semibold mb-1">Category Name *</label>
+                        <input type="text" name="category_name" class="form-control form-control-sm text-uppercase" required>
+                    </div>
+                    <div class="form-check form-switch m-0 pb-3 border-bottom">
+                        <input class="form-check-input" type="checkbox" name="status" id="catStatus" checked>
+                        <label class="form-check-label small fw-semibold text-secondary" for="catStatus">Active Status</label>
+                    </div>
+                </div>
+                <div class="modal-footer p-2 bg-light d-flex justify-content-between border-top-0">
+                    <button type="reset" class="btn btn-light border btn-sm">Reset</button>
+                    <button type="submit" class="btn btn-primary btn-sm fw-semibold">Save</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+<div class="modal fade" id="addSrvModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-sm modal-dialog-centered">
+        <div class="modal-content shadow">
+            <div class="modal-header bg-light py-2 px-3 border-bottom">
+                <h6 class="modal-title fw-bold text-primary"><i class="bi bi-briefcase-medical"></i> Add Service</h6>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <form onsubmit="submitAjaxForm(event, 'add_service')">
+                <div class="modal-body p-3">
+                    <div class="mb-3">
+                        <label class="form-label small text-secondary fw-semibold mb-1">Service Name *</label>
+                        <input type="text" name="service_name" class="form-control form-control-sm text-uppercase" placeholder="E.G. OXYGEN (O2) CHARGES" required>
+                    </div>
+                    <div class="form-check form-switch m-0 pb-3 border-bottom">
+                        <input class="form-check-input" type="checkbox" name="status" id="srvStatus" checked>
+                        <label class="form-check-label small fw-semibold text-secondary" for="srvStatus">Active Status</label>
+                    </div>
+                </div>
+                <div class="modal-footer p-2 bg-light d-flex justify-content-between border-top-0">
+                    <button type="reset" class="btn btn-light border btn-sm">Reset</button>
+                    <button type="submit" class="btn btn-primary btn-sm fw-semibold">Save</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+<div class="modal fade" id="addRoomCatModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-sm modal-dialog-centered">
+        <div class="modal-content shadow">
+            <div class="modal-header bg-light py-2 px-3 border-bottom">
+                <h6 class="modal-title fw-bold text-primary"><i class="bi bi-building"></i> Add Room Category</h6>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <form onsubmit="submitAjaxForm(event, 'add_room_category')">
+                <div class="modal-body p-3">
+                    <div class="mb-3">
+                        <label class="form-label small text-secondary fw-semibold mb-1">Room Category Name *</label>
+                        <input type="text" name="room_category_name" class="form-control form-control-sm text-uppercase" placeholder="E.G. PRIVATE AC / ICU" required>
+                    </div>
+                    <div class="form-check form-switch m-0 pb-3 border-bottom">
+                        <input class="form-check-input" type="checkbox" name="status" id="roomCatStatus" checked>
+                        <label class="form-check-label small fw-semibold text-secondary" for="roomCatStatus">Active Status</label>
+                    </div>
+                </div>
+                <div class="modal-footer p-2 bg-light d-flex justify-content-between border-top-0">
+                    <button type="reset" class="btn btn-light border btn-sm">Reset</button>
+                    <button type="submit" class="btn btn-primary btn-sm fw-semibold">Save</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
 <script>
+let allInsurances = <?= json_encode($insurances, JSON_UNESCAPED_UNICODE) ?>;
+let allRooms = <?= json_encode($rooms, JSON_UNESCAPED_UNICODE) ?>;
+
+function escapeHtml(value) {
+    const div = document.createElement('div');
+    div.textContent = value ?? '';
+    return div.innerHTML;
+}
+
+function submitAjaxForm(e, action) {
+    e.preventDefault();
+    const form = e.target;
+    const data = new FormData(form);
+    data.append('ajax_action', action);
+
+    fetch('master_ipd_tariff.php', { method: 'POST', body: data })
+        .then(r => r.json())
+        .then(res => {
+            if (res.success) {
+                const modalEl = form.closest('.modal');
+                const modal = bootstrap.Modal.getInstance(modalEl);
+                if (modal) modal.hide();
+                form.reset();
+                refreshDropdownMasters();
+                Swal.fire({ icon: 'success', title: 'Added!', timer: 1200, showConfirmButton: false });
+            } else {
+                Swal.fire('Error', res.error || 'Could not save', 'error');
+            }
+        })
+        .catch(() => Swal.fire('Error', 'Network error occurred', 'error'));
+}
+
+function refreshDropdownMasters() {
+    fetch('?ajax_masters=1', { cache: 'no-store' })
+        .then(r => r.json())
+        .then(data => {
+            if (!data.success) return;
+
+            const srvSel = document.getElementById('service_id');
+            const srvVal = srvSel.value;
+            let srvHtml = '<option value="">-- Choose Service --</option>';
+            (data.services || []).forEach(s => { srvHtml += `<option value="${s.id}">${escapeHtml(s.service_name)}</option>`; });
+            srvSel.innerHTML = srvHtml;
+            srvSel.value = srvVal;
+
+            const rcSel = document.getElementById('room_category_id');
+            const rcVal = rcSel.value;
+            let rcHtml = '<option value="">-- All Room Categories --</option>';
+            (data.room_categories || []).forEach(rc => { rcHtml += `<option value="${rc.id}">${escapeHtml(rc.category_name)}</option>`; });
+            rcSel.innerHTML = rcHtml;
+            rcSel.value = rcVal;
+
+            allRooms = data.rooms || [];
+            filterRoomDropdown(document.getElementById('room_id').value);
+
+            const catSel = document.getElementById('category_id');
+            const catVal = catSel.value;
+            let catHtml = '<option value="">-- Choose Category --</option>';
+            (data.categories || []).forEach(c => { catHtml += `<option value="${c.id}">${escapeHtml(c.category_name)}</option>`; });
+            catSel.innerHTML = catHtml;
+            catSel.value = catVal;
+
+            allInsurances = data.insurances || [];
+            if (catVal) onCategoryChange();
+        })
+        .catch(err => console.error('Dropdown refresh error:', err));
+}
+
+function toggleRoomFields(show) {
+    const chk = document.getElementById('room_wise_toggle');
+    const rcCol = document.getElementById('room_category_col');
+    const rmCol = document.getElementById('room_col');
+    if (chk) chk.checked = !!show;
+    if (rcCol) rcCol.style.display = show ? '' : 'none';
+    if (rmCol) rmCol.style.display = show ? '' : 'none';
+    if (!show) {
+        const rcSel = document.getElementById('room_category_id');
+        const rmSel = document.getElementById('room_id');
+        if (rcSel) rcSel.value = '';
+        if (rmSel) rmSel.value = '';
+    }
+}
+
+function onRoomWiseToggle(checked) {
+    toggleRoomFields(checked);
+    onCategoryChange();
+}
+
+function onChargeHeadChange() {
+    const head = document.getElementById('charge_head')?.value || '';
+    if (head === 'ROOM') {
+        toggleRoomFields(true);
+    } else if (Number(document.getElementById('edit_id').value || 0) === 0) {
+        const rcVal = document.getElementById('room_category_id')?.value || '';
+        const rmVal = document.getElementById('room_id')?.value || '';
+        if (!rcVal && !rmVal) toggleRoomFields(false);
+    }
+    onCategoryChange();
+}
+
+function onServiceOrScopeChange() {
+    const srvSel = document.getElementById('service_id');
+    const opt = srvSel.options[srvSel.selectedIndex];
+    const headSel = document.getElementById('charge_head');
+    if (opt && srvSel.value && headSel && Number(document.getElementById('edit_id').value || 0) === 0) {
+        const u = opt.text.toUpperCase();
+        if (u.includes('ROOM') || u.includes('BED') || u.includes('WARD')) headSel.value = 'ROOM';
+        else if (u.includes('NURS')) headSel.value = 'NURSING';
+        else if (u.includes('O2') || u.includes('OXYGEN')) headSel.value = 'OXYGEN';
+        else if (u.includes('MONITOR') || u.includes('VENTILATOR')) headSel.value = 'MONITOR';
+        else if (u.includes('CONSUM') || u.includes('DRESS')) headSel.value = 'CONSUMABLES';
+        else if (u.includes('ICU') || u.includes('VISIT') || u.includes('CONSULT') || u.includes('IPD')) headSel.value = 'DOCTOR';
+        else headSel.value = 'MANUAL';
+        toggleRoomFields(headSel.value === 'ROOM');
+    }
+    onCategoryChange();
+}
+
+function filterRoomDropdown(preserveRoomId = '') {
+    const rcId = document.getElementById('room_category_id').value;
+    const roomSel = document.getElementById('room_id');
+    const curVal = preserveRoomId || roomSel.value;
+    let html = '<option value="">-- All Rooms in Category --</option>';
+    allRooms.forEach(rm => {
+        if (!rcId || String(rm.category_id) === String(rcId)) {
+            html += `<option value="${rm.id}" data-cat="${rm.category_id}">${escapeHtml(rm.room_no)}</option>`;
+        }
+    });
+    roomSel.innerHTML = html;
+    if (curVal && Array.from(roomSel.options).some(o => o.value === String(curVal))) {
+        roomSel.value = curVal;
+    } else {
+        roomSel.value = '';
+    }
+}
+
+function onRoomCategoryChange() {
+    filterRoomDropdown();
+    onCategoryChange();
+}
+
+function onCategoryChange(selectedInsId = null) {
+    const catId     = document.getElementById('category_id').value;
+    const serviceId = document.getElementById('service_id').value;
+    const roomCatId = document.getElementById('room_category_id').value || 0;
+    const roomId    = document.getElementById('room_id').value || 0;
+    const container = document.getElementById('insurance_container');
+    const listDiv   = document.getElementById('insurance_list');
+
+    listDiv.innerHTML = '';
+    if (!catId) {
+        container.style.display = 'none';
+        return;
+    }
+
+    const filtered = allInsurances.filter(ins => String(ins.category_id) === String(catId));
+    if (filtered.length === 0) {
+        listDiv.innerHTML = '<div class="text-muted small">No specific insurances found for this category. Rate will apply to Base Category.</div>';
+        container.style.display = 'block';
+        return;
+    }
+
+    renderInsuranceList(filtered, selectedInsId, [], false);
+    container.style.display = 'block';
+
+    if (serviceId && catId) {
+        fetch('?ajax_tariffs=1'
+            + '&service_id=' + encodeURIComponent(serviceId)
+            + '&room_category_id=' + encodeURIComponent(roomCatId)
+            + '&room_id=' + encodeURIComponent(roomId)
+            + '&category_id=' + encodeURIComponent(catId), { cache: 'no-store' })
+            .then(r => r.json())
+            .then(data => {
+                if (!data.success) return;
+                renderInsuranceList(filtered, selectedInsId, data.used_insurance_ids || [], !!data.base_exists);
+            })
+            .catch(() => {});
+    }
+}
+
+function renderInsuranceList(filtered, selectedInsId, usedInsuranceIds, baseExists) {
+    const listDiv = document.getElementById('insurance_list');
+    const isEdit = Number(document.getElementById('edit_id').value || 0) > 0;
+    const usedSet = new Set((usedInsuranceIds || []).map(String));
+
+    let html = `
+        <div class="col-12 mb-1">
+            <div class="form-check border-bottom pb-2">
+                <input class="form-check-input" type="checkbox" id="selectAllIns" onchange="toggleAllIns(this)" ${baseExists && !isEdit ? 'disabled' : ''}>
+                <label class="form-check-label fw-bold text-dark small" for="selectAllIns">
+                    Select All Available Insurances
+                </label>
+            </div>
+        </div>
+    `;
+
+    filtered.forEach(ins => {
+        const alreadyUsed = usedSet.has(String(ins.id));
+        const isEditingThis = selectedInsId && String(selectedInsId) === String(ins.id);
+        const disabled = !isEdit && alreadyUsed && !isEditingThis;
+        const checked = isEditingThis ? 'checked' : '';
+
+        html += `
+            <div class="col-lg-3 col-md-4 col-sm-6">
+                <div class="form-check">
+                    <input class="form-check-input ins-chk" type="checkbox" name="insurance_ids[]" value="${ins.id}" id="ins_${ins.id}" ${checked} ${disabled ? 'disabled' : ''}>
+                    <label class="form-check-label small ${disabled ? 'text-muted' : ''}" for="ins_${ins.id}">
+                        ${escapeHtml(ins.insurance_name)}
+                        ${disabled ? '<span class="badge bg-secondary ms-1">Already Added</span>' : ''}
+                    </label>
+                </div>
+            </div>
+        `;
+    });
+
+    if (baseExists && !isEdit) {
+        html += `
+            <div class="col-12 mt-2">
+                <div class="alert alert-warning py-2 mb-0 small">
+                    Base Category tariff already exists for this Service + Room + Category. Select specific remaining insurances to map.
+                </div>
+            </div>
+        `;
+    }
+
+    listDiv.innerHTML = html;
+    updateSelectAll();
+}
+
+function toggleAllIns(source) {
+    document.querySelectorAll('.ins-chk:not(:disabled)').forEach(cb => { cb.checked = source.checked; });
+}
+
+function updateSelectAll() {
+    const selectAll = document.getElementById('selectAllIns');
+    const enabled = document.querySelectorAll('.ins-chk:not(:disabled)');
+    if (!selectAll || enabled.length === 0) return;
+    const checked = document.querySelectorAll('.ins-chk:not(:disabled):checked');
+    selectAll.checked = (checked.length === enabled.length);
+}
+
+document.addEventListener('change', e => {
+    if (e.target.classList.contains('ins-chk')) updateSelectAll();
+});
+
+document.getElementById('searchInput')?.addEventListener('keyup', function () {
+    const val = this.value.toLowerCase().trim();
+    document.querySelectorAll('#tariffTable tbody tr').forEach(tr => {
+        tr.style.display = tr.innerText.toLowerCase().includes(val) ? '' : 'none';
+    });
+});
+
+function editRowFromJson(button) {
+    const raw = button?.getAttribute('data-row');
+    if (!raw) return;
+    editRow(JSON.parse(raw));
+}
+
+function editRow(data) {
+    if (!data || !data.tariff_id) return;
+    document.getElementById('edit_id').value = data.tariff_id;
+    document.getElementById('service_id').value = data.service_id || '';
+    document.getElementById('charge_head').value = data.charge_head || 'MANUAL';
+    document.getElementById('unit_label').value = data.unit_label || 'day';
+    const hasRoomScope = !!(data.room_category_id || data.room_id || data.charge_head === 'ROOM');
+    toggleRoomFields(hasRoomScope);
+    document.getElementById('room_category_id').value = data.room_category_id || '';
+    filterRoomDropdown(data.room_id ? String(data.room_id) : '');
+    document.getElementById('category_id').value = data.category_id || '';
+    document.getElementById('rate').value = data.rate ?? '0.00';
+    document.getElementById('status').checked = parseInt(data.status, 10) === 1;
+
+    document.getElementById('formTitle').innerHTML = '<i class="bi bi-pencil-square text-warning me-1"></i> Edit IPD Service Tariff';
+    document.getElementById('btnSubmit').innerText = 'Update Tariff';
+    onCategoryChange(data.insurance_id ? parseInt(data.insurance_id, 10) : null);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function resetForm() {
+    document.getElementById('edit_id').value = '0';
+    document.getElementById('formTitle').innerHTML = '<i class="bi bi-hospital text-primary me-1"></i> Add IPD Service Tariff (Bed, Nursing, Oxygen, Procedures)';
+    document.getElementById('btnSubmit').innerText = 'Save Tariff';
+    document.getElementById('insurance_container').style.display = 'none';
+    document.getElementById('insurance_list').innerHTML = '';
+    setTimeout(() => {
+        toggleRoomFields(false);
+        filterRoomDropdown();
+    }, 10);
+}
+
+function confirmToggle(id, currentStatus) {
+    const actionTxt = (currentStatus === 1) ? 'Deactivate' : 'Activate';
+    Swal.fire({
+        title: actionTxt + ' Tariff?',
+        text: 'This will ' + actionTxt.toLowerCase() + ' the selected IPD tariff rate.',
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonColor: currentStatus === 1 ? '#dc3545' : '#198754',
+        confirmButtonText: 'Yes, ' + actionTxt + '!'
+    }).then(res => {
+        if (res.isConfirmed) {
+            window.location.href = '?toggle_status=' + id + '&st=' + currentStatus;
+        }
+    });
+}
+
+function confirmDelete(id) {
+    Swal.fire({
+        title: 'Delete Tariff Rule?',
+        text: 'This cannot be undone.',
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonColor: '#dc3545',
+        confirmButtonText: 'Yes, Delete!'
+    }).then(res => {
+        if (res.isConfirmed) {
+            window.location.href = '?delete_id=' + id;
+        }
+    });
+}
+
 <?php if (isset($_SESSION['swal_success'])): ?>
     Swal.fire({ icon: 'success', title: 'Success', text: <?= json_encode($_SESSION['swal_success']) ?>, timer: 1800, showConfirmButton: false });
     <?php unset($_SESSION['swal_success']); ?>
 <?php endif; ?>
-<?php if (!empty($err)): ?>
-    Swal.fire({ icon: 'error', title: 'Error', text: <?= json_encode($err) ?> });
+<?php if (isset($_SESSION['swal_error'])): ?>
+    Swal.fire({ icon: 'error', title: 'Error', text: <?= json_encode($_SESSION['swal_error']) ?> });
+    <?php unset($_SESSION['swal_error']); ?>
 <?php endif; ?>
-
-function editChargeItem(c) {
-    document.getElementById('chargeFormTitle').innerHTML = '<i class="bi bi-pencil text-warning me-1"></i> EDIT IPD CHARGE ITEM';
-    document.getElementById('edit_charge_id').value = c.charge_id || 0;
-    document.getElementById('cm_head').value = c.charge_head || 'MANUAL';
-    document.getElementById('cm_name').value = c.charge_name || '';
-    document.getElementById('cm_unit').value = c.unit_label || 'day';
-    document.getElementById('cm_rate').value = Number(c.default_rate || 0).toFixed(2);
-    document.getElementById('cm_status').checked = (Number(c.status) === 1);
-    document.getElementById('cm_submit_btn').textContent = 'UPDATE CHARGE ITEM';
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-}
-
-function resetChargeForm() {
-    document.getElementById('chargeFormTitle').innerHTML = '<i class="bi bi-tag text-primary me-1"></i> ADD IPD CHARGE ITEM';
-    document.getElementById('edit_charge_id').value = '0';
-    document.getElementById('cm_head').value = 'ROOM';
-    document.getElementById('cm_name').value = '';
-    document.getElementById('cm_unit').value = 'day';
-    document.getElementById('cm_rate').value = '0.00';
-    document.getElementById('cm_status').checked = true;
-    document.getElementById('cm_submit_btn').textContent = 'SAVE CHARGE ITEM';
-}
-
-function editTariffRule(t) {
-    document.getElementById('tariffFormTitle').innerHTML = '<i class="bi bi-pencil text-warning me-1"></i> EDIT TARIFF RATE';
-    document.getElementById('edit_tariff_id').value = t.tariff_id || 0;
-    document.getElementById('tm_charge_id').value = t.charge_id || '';
-    document.getElementById('tm_room_cat_id').value = t.room_category_id || '';
-    document.getElementById('tm_cat_id').value = t.category_id || '';
-    document.getElementById('tm_ins_id').value = t.insurance_id || '';
-    document.getElementById('tm_rate').value = Number(t.rate || 0).toFixed(2);
-    document.getElementById('tm_status').checked = (Number(t.status) === 1);
-    document.getElementById('tm_submit_btn').textContent = 'UPDATE';
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-}
-
-function resetTariffForm() {
-    document.getElementById('tariffFormTitle').innerHTML = '<i class="bi bi-currency-rupee text-success me-1"></i> ASSIGN WARD / CATEGORY / INSURANCE TARIFF RATE';
-    document.getElementById('edit_tariff_id').value = '0';
-    document.getElementById('tm_charge_id').value = '';
-    document.getElementById('tm_room_cat_id').value = '';
-    document.getElementById('tm_cat_id').value = '';
-    document.getElementById('tm_ins_id').value = '';
-    document.getElementById('tm_rate').value = '0.00';
-    document.getElementById('tm_status').checked = true;
-    document.getElementById('tm_submit_btn').textContent = 'SAVE';
-}
-
-document.getElementById('tariffSearch')?.addEventListener('keyup', function() {
-    const q = this.value.toUpperCase();
-    document.querySelectorAll('#tariffTable tbody tr').forEach(tr => {
-        tr.style.display = tr.innerText.toUpperCase().includes(q) ? '' : 'none';
-    });
-});
 </script>
 
 <?php require_once __DIR__ . '/layout_footer.php'; ?>
