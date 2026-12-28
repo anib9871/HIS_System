@@ -2,12 +2,18 @@
 // admin/opd_daily_collection.php - OPD collection ledger and refund register
 // IPD can use the same ledger later by setting source_type='IPD'.
 date_default_timezone_set('Asia/Kolkata');
-$page_title = 'Daily OPD Collection';
+$page_title = 'Daily Collection Register (OPD & IPD)';
 require_once __DIR__ . '/../config/tenant_db.php';
 require_once __DIR__ . '/../config/audit_helper.php';
+require_once __DIR__ . '/../config/ipd_billing_helper.php';
 $org_id = (int)($_SESSION['org_id'] ?? 1);
 $center_id = (int)($_SESSION['center_id'] ?? 1);
 $today = date('Y-m-d');
+
+try {
+    his_ensure_ipd_financial_schema($tenant_pdo);
+    his_migrate_legacy_ipd_advances($tenant_pdo, $org_id, $center_id);
+} catch (Throwable $ignored) {}
 
 $tenant_pdo->exec("CREATE TABLE IF NOT EXISTS opd_payment_transactions (
  transaction_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -103,31 +109,55 @@ if(!$validFrom || $validFrom->format('Y-m-d')!==$fromDate) $fromDate=$today;
 if(!$validTo || $validTo->format('Y-m-d')!==$toDate) $toDate=$today;
 if($fromDate>$toDate){ $swap=$fromDate; $fromDate=$toDate; $toDate=$swap; }
 $tab=($_GET['tab'] ?? 'collection')==='refunds'?'REFUND':'PAYMENT';
+$sourceFilter=strtoupper(trim((string)($_GET['source'] ?? 'ALL')));
+if(!in_array($sourceFilter,['ALL','OPD','IPD'],true)) $sourceFilter='ALL';
 $modeFilter=trim((string)($_GET['mode'] ?? ''));
 $doctorFilter=(int)($_GET['doctor_id'] ?? 0);
-$where="t.org_id=? AND t.center_id=? AND t.source_type='OPD' AND t.status='ACTIVE' AND t.payment_date BETWEEN ? AND ? AND t.transaction_type=?";
+$where="t.org_id=? AND t.center_id=? AND t.status='ACTIVE' AND t.payment_date BETWEEN ? AND ? AND t.transaction_type=?";
 $params=[$org_id,$center_id,$fromDate,$toDate,$tab];
+if($sourceFilter==='OPD'){ $where.=" AND t.source_type='OPD'"; }
+elseif($sourceFilter==='IPD'){ $where.=" AND t.source_type='IPD'"; }
+else { $where.=" AND t.source_type IN ('OPD','IPD')"; }
 if(in_array($modeFilter,['Cash','UPI','Card','Net Banking'],true)){ $where.=' AND t.payment_mode=?'; $params[]=$modeFilter; }
-if($doctorFilter>0){$where.=' AND v.doctor_id=?';$params[]=$doctorFilter;}
-$q=$tenant_pdo->prepare("SELECT t.*,v.receipt_no,v.token_no,v.doctor_id,p.fullname,p.uhid,d.full_name AS doctor_name FROM opd_payment_transactions t JOIN opd_visits v ON v.visit_id=t.source_id AND v.org_id=t.org_id AND v.center_id=t.center_id JOIN patient_master p ON p.patient_id=v.patient_id LEFT JOIN master_doctors d ON d.id=v.doctor_id WHERE $where ORDER BY t.transaction_id DESC");
+if($doctorFilter>0){$where.=' AND COALESCE(v.doctor_id, ia.doctor_id)=?';$params[]=$doctorFilter;}
+$q=$tenant_pdo->prepare("
+    SELECT t.*,
+           COALESCE(CAST(v.receipt_no AS CHAR), ia.ipd_no, CAST(t.source_id AS CHAR)) AS doc_ref_no,
+           COALESCE(p.fullname, ip.fullname, 'Unknown') AS fullname,
+           COALESCE(p.uhid, ip.uhid, '') AS uhid,
+           d.full_name AS doctor_name
+    FROM opd_payment_transactions t
+    LEFT JOIN opd_visits v ON t.source_type='OPD' AND v.visit_id=t.source_id AND v.org_id=t.org_id AND v.center_id=t.center_id
+    LEFT JOIN patient_master p ON p.patient_id=v.patient_id
+    LEFT JOIN ipd_admissions ia ON t.source_type='IPD' AND ia.ipd_id=t.source_id AND ia.org_id=t.org_id AND ia.center_id=t.center_id
+    LEFT JOIN patient_master ip ON ip.patient_id=ia.patient_id
+    LEFT JOIN master_doctors d ON d.id=COALESCE(v.doctor_id, ia.doctor_id)
+    WHERE $where
+    ORDER BY t.transaction_id DESC
+");
 $q->execute($params);$transactions=$q->fetchAll(PDO::FETCH_ASSOC);
-$sumQ=$tenant_pdo->prepare("SELECT transaction_type,payment_mode,SUM(amount) total FROM opd_payment_transactions WHERE org_id=? AND center_id=? AND source_type='OPD' AND status='ACTIVE' AND payment_date BETWEEN ? AND ? GROUP BY transaction_type,payment_mode");
-$sumQ->execute([$org_id,$center_id,$fromDate,$toDate]);$totals=['PAYMENT'=>0,'REFUND'=>0,'Cash'=>0,'UPI'=>0,'Card'=>0,'Net Banking'=>0];
+$sumWhere="org_id=? AND center_id=? AND status='ACTIVE' AND payment_date BETWEEN ? AND ?";
+$sumParams=[$org_id,$center_id,$fromDate,$toDate];
+if($sourceFilter==='OPD'){ $sumWhere.=" AND source_type='OPD'"; }
+elseif($sourceFilter==='IPD'){ $sumWhere.=" AND source_type='IPD'"; }
+else { $sumWhere.=" AND source_type IN ('OPD','IPD')"; }
+$sumQ=$tenant_pdo->prepare("SELECT transaction_type,payment_mode,SUM(amount) total FROM opd_payment_transactions WHERE $sumWhere GROUP BY transaction_type,payment_mode");
+$sumQ->execute($sumParams);$totals=['PAYMENT'=>0,'REFUND'=>0,'Cash'=>0,'UPI'=>0,'Card'=>0,'Net Banking'=>0];
 foreach($sumQ->fetchAll(PDO::FETCH_ASSOC) as $r){$totals[$r['transaction_type']]+=(float)$r['total']; if($r['transaction_type']==='PAYMENT')$totals[$r['payment_mode']]=($totals[$r['payment_mode']]??0)+(float)$r['total'];}
 $doctorsQ=$tenant_pdo->prepare("SELECT id,full_name FROM master_doctors WHERE org_id=? AND center_id=? AND status=1 ORDER BY full_name");$doctorsQ->execute([$org_id,$center_id]);$doctors=$doctorsQ->fetchAll(PDO::FETCH_ASSOC);
 $visitsQ=$tenant_pdo->prepare("SELECT v.visit_id,v.receipt_no,v.token_no,p.fullname,p.uhid FROM opd_visits v JOIN patient_master p ON p.patient_id=v.patient_id WHERE v.org_id=? AND v.center_id=? ORDER BY v.visit_id DESC LIMIT 300");$visitsQ->execute([$org_id,$center_id]);$visits=$visitsQ->fetchAll(PDO::FETCH_ASSOC);
 require_once __DIR__.'/layout_header.php';
 ?>
 <div class="container-fluid py-3">
- <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3"><div><h4 class="mb-0">Daily OPD Collection</h4><small class="text-muted">Payment and refund transaction register</small></div><button class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#entryModal">+ Add Payment / Refund</button></div>
+ <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3"><div><h4 class="mb-0">Daily Collection Register (OPD &amp; IPD)</h4><small class="text-muted">Unified OPD &amp; IPD payment and refund transaction register</small></div><button class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#entryModal">+ Add OPD Payment / Refund</button></div>
  <?php if($msg):?><div class="alert alert-success"><?=htmlspecialchars($msg)?></div><?php endif;?>
  <?php if($err):?><div class="alert alert-danger"><?=htmlspecialchars($err)?></div><?php endif;?>
  <?php if(!empty($migration_error)):?><div class="alert alert-warning">Legacy payment import warning: <?=htmlspecialchars($migration_error)?></div><?php endif;?>
- <form class="row g-2 align-items-end mb-3" method="get"><div class="col-auto"><label class="form-label">From Date</label><input type="date" name="from_date" class="form-control" value="<?=htmlspecialchars($fromDate)?>" required></div><div class="col-auto"><label class="form-label">To Date</label><input type="date" name="to_date" class="form-control" value="<?=htmlspecialchars($toDate)?>" required></div><div class="col-auto"><label class="form-label">Doctor</label><select name="doctor_id" class="form-select"><option value="0">All Doctors</option><?php foreach($doctors as $doc):?><option value="<?=$doc['id']?>" <?=$doctorFilter===(int)$doc['id']?'selected':''?>><?=htmlspecialchars($doc['full_name'])?></option><?php endforeach;?></select></div><div class="col-auto"><label class="form-label">Mode</label><select name="mode" class="form-select"><option value="">All Modes</option><?php foreach(['Cash','UPI','Card','Net Banking'] as $m):?><option <?=$modeFilter===$m?'selected':''?>><?=$m?></option><?php endforeach;?></select></div><input type="hidden" name="tab" value="<?=strtolower($tab)==='refund'?'refunds':'collection'?>"><div class="col-auto"><button class="btn btn-dark">Apply</button> <a class="btn btn-outline-secondary" href="opd_daily_collection.php">Today</a></div></form>
+ <form class="row g-2 align-items-end mb-3" method="get"><div class="col-auto"><label class="form-label">From Date</label><input type="date" name="from_date" class="form-control" value="<?=htmlspecialchars($fromDate)?>" required></div><div class="col-auto"><label class="form-label">To Date</label><input type="date" name="to_date" class="form-control" value="<?=htmlspecialchars($toDate)?>" required></div><div class="col-auto"><label class="form-label">Source</label><select name="source" class="form-select"><option value="ALL" <?=$sourceFilter==='ALL'?'selected':''?>>All (OPD + IPD)</option><option value="OPD" <?=$sourceFilter==='OPD'?'selected':''?>>OPD Only</option><option value="IPD" <?=$sourceFilter==='IPD'?'selected':''?>>IPD Only</option></select></div><div class="col-auto"><label class="form-label">Doctor</label><select name="doctor_id" class="form-select"><option value="0">All Doctors</option><?php foreach($doctors as $doc):?><option value="<?=$doc['id']?>" <?=$doctorFilter===(int)$doc['id']?'selected':''?>><?=htmlspecialchars($doc['full_name'])?></option><?php endforeach;?></select></div><div class="col-auto"><label class="form-label">Mode</label><select name="mode" class="form-select"><option value="">All Modes</option><?php foreach(['Cash','UPI','Card','Net Banking'] as $m):?><option <?=$modeFilter===$m?'selected':''?>><?=$m?></option><?php endforeach;?></select></div><input type="hidden" name="tab" value="<?=strtolower($tab)==='refund'?'refunds':'collection'?>"><div class="col-auto"><button class="btn btn-dark">Apply</button> <a class="btn btn-outline-secondary" href="opd_daily_collection.php">Today</a></div></form>
  <div class="row g-2 mb-3"><div class="col-6 col-lg-3"><div class="card"><div class="card-body"><small class="text-muted">Total Collection</small><h4 class="mb-0">₹<?=number_format($totals['PAYMENT'],2)?></h4></div></div></div><div class="col-6 col-lg-3"><div class="card"><div class="card-body"><small class="text-muted">Total Refund</small><h4 class="mb-0 text-danger">₹<?=number_format($totals['REFUND'],2)?></h4></div></div></div><div class="col-6 col-lg-3"><div class="card"><div class="card-body"><small class="text-muted">Net Collection</small><h4 class="mb-0 text-success">₹<?=number_format($totals['PAYMENT']-$totals['REFUND'],2)?></h4></div></div></div><div class="col-6 col-lg-3"><div class="card"><div class="card-body"><small class="text-muted">Cash / UPI / Card / Bank</small><div class="small fw-semibold">₹<?=number_format($totals['Cash'],2)?> / ₹<?=number_format($totals['UPI'],2)?><br>₹<?=number_format($totals['Card'],2)?> / ₹<?=number_format($totals['Net Banking'],2)?></div></div></div></div></div>
- <ul class="nav nav-tabs mb-2"><li class="nav-item"><a class="nav-link <?=$tab==='PAYMENT'?'active':''?>" href="?from_date=<?=urlencode($fromDate)?>&to_date=<?=urlencode($toDate)?>&doctor_id=<?=$doctorFilter?>&mode=<?=urlencode($modeFilter)?>&tab=collection">Collections</a></li><li class="nav-item"><a class="nav-link <?=$tab==='REFUND'?'active':''?>" href="?from_date=<?=urlencode($fromDate)?>&to_date=<?=urlencode($toDate)?>&doctor_id=<?=$doctorFilter?>&mode=<?=urlencode($modeFilter)?>&tab=refunds">Refunds</a></li></ul>
- <div class="card"><div class="table-responsive"><table class="table table-sm table-striped table-hover mb-0"><thead><tr><th>Time</th><th>Receipt</th><th>Patient / UHID</th><th>Doctor</th><th>Mode</th><th>Reference</th><th class="text-end">Amount</th><th>Remarks</th></tr></thead><tbody>
- <?php if(!$transactions):?><tr><td colspan="8" class="text-center text-muted py-4">No <?=strtolower($tab)?> entries for this date range.</td></tr><?php else: foreach($transactions as $t):?><tr><td><?=date('h:i A',strtotime($t['created_at']))?></td><td><?=htmlspecialchars((string)($t['receipt_no'] ?? $t['source_id']))?></td><td><strong><?=htmlspecialchars($t['fullname'])?></strong><br><small><?=htmlspecialchars($t['uhid'] ?? '')?></small></td><td><?=htmlspecialchars($t['doctor_name'] ?? '-')?></td><td><?=htmlspecialchars($t['payment_mode'])?></td><td><?=htmlspecialchars($t['transaction_ref'] ?? '-')?></td><td class="text-end fw-bold">₹<?=number_format((float)$t['amount'],2)?></td><td><?=htmlspecialchars($t['remarks'] ?? '')?></td></tr><?php endforeach;endif;?>
+ <ul class="nav nav-tabs mb-2"><li class="nav-item"><a class="nav-link <?=$tab==='PAYMENT'?'active':''?>" href="?from_date=<?=urlencode($fromDate)?>&to_date=<?=urlencode($toDate)?>&source=<?=urlencode($sourceFilter)?>&doctor_id=<?=$doctorFilter?>&mode=<?=urlencode($modeFilter)?>&tab=collection">Collections</a></li><li class="nav-item"><a class="nav-link <?=$tab==='REFUND'?'active':''?>" href="?from_date=<?=urlencode($fromDate)?>&to_date=<?=urlencode($toDate)?>&source=<?=urlencode($sourceFilter)?>&doctor_id=<?=$doctorFilter?>&mode=<?=urlencode($modeFilter)?>&tab=refunds">Refunds</a></li></ul>
+ <div class="card"><div class="table-responsive"><table class="table table-sm table-striped table-hover mb-0"><thead><tr><th>Time</th><th>Source</th><th>Receipt / IPD</th><th>Patient / UHID</th><th>Doctor</th><th>Mode</th><th>Reference</th><th class="text-end">Amount</th><th>Remarks</th></tr></thead><tbody>
+ <?php if(!$transactions):?><tr><td colspan="9" class="text-center text-muted py-4">No <?=strtolower($tab)?> entries for this date range.</td></tr><?php else: foreach($transactions as $t):?><tr><td><?=date('h:i A',strtotime($t['created_at']))?></td><td><span class="badge <?=($t['source_type']==='IPD')?'bg-primary':'bg-info text-dark'?>"><?=htmlspecialchars($t['source_type'])?></span></td><td><?=htmlspecialchars((string)($t['doc_ref_no'] ?? $t['source_id']))?></td><td><strong><?=htmlspecialchars($t['fullname'])?></strong><br><small><?=htmlspecialchars($t['uhid'] ?? '')?></small></td><td><?=htmlspecialchars($t['doctor_name'] ?? '-')?></td><td><?=htmlspecialchars($t['payment_mode'])?></td><td><?=htmlspecialchars($t['transaction_ref'] ?? '-')?></td><td class="text-end fw-bold">₹<?=number_format((float)$t['amount'],2)?></td><td><?=htmlspecialchars($t['remarks'] ?? '')?></td></tr><?php endforeach;endif;?>
  </tbody></table></div></div>
 </div>
 <div class="modal fade" id="entryModal" tabindex="-1"><div class="modal-dialog"><form method="post" class="modal-content"><div class="modal-header"><h5 class="modal-title">Add Payment / Refund</h5><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div><div class="modal-body"><input type="hidden" name="save_transaction" value="1"><div class="mb-2"><label class="form-label">OPD Bill / Patient</label><select class="form-select" name="visit_id" required><option value="">Select bill</option><?php foreach($visits as $v):?><option value="<?=$v['visit_id']?>"><?=htmlspecialchars(($v['receipt_no']?:$v['visit_id']).' - '.$v['fullname'].' ('.$v['uhid'].')')?></option><?php endforeach;?></select></div><div class="row g-2"><div class="col-6"><label class="form-label">Type</label><select name="transaction_type" class="form-select"><option value="PAYMENT">Payment</option><option value="REFUND">Refund</option></select></div><div class="col-6"><label class="form-label">Date</label><input type="date" name="payment_date" class="form-control" value="<?=$today?>" required></div><div class="col-6"><label class="form-label">Mode</label><select name="payment_mode" class="form-select"><option>Cash</option><option>UPI</option><option>Card</option><option>Net Banking</option></select></div><div class="col-6"><label class="form-label">Amount</label><input type="number" name="amount" class="form-control" min="0.01" step="0.01" required></div><div class="col-12"><label class="form-label">UTR / Transaction Reference</label><input name="transaction_ref" class="form-control" maxlength="150"></div><div class="col-12"><label class="form-label">Remarks</label><input name="remarks" class="form-control"></div></div></div><div class="modal-footer"><button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button><button class="btn btn-primary">Save Entry</button></div></form></div></div>
