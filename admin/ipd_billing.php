@@ -327,83 +327,93 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
-    // ACTION: SAVE TPA / INSURER & PRE-AUTH METADATA
-    if ($action === 'save_tpa_meta' && $ipd_id > 0) {
-        try {
-            $tpa_insurer = trim((string)($_POST['tpa_insurer'] ?? ''));
-            $policy_no   = trim((string)($_POST['policy_no'] ?? ''));
-            $tpa_preauth = max(0, round((float)($_POST['tpa_preauth_amount'] ?? 0), 2));
-            $bill_notes  = trim((string)($_POST['bill_notes'] ?? ''));
+    // SHARED: PERSIST DISCOUNT & INSURANCE/TPA METADATA (USED BY FINAL SAVE & DISCHARGE)
+    $persistBillDiscountAndTpa = function (int $targetIpdId, array $postData) use ($tenant_pdo, $org_id, $center_id, $user_id): void {
+        $admCheck = $tenant_pdo->prepare("SELECT patient_id, status FROM ipd_admissions WHERE ipd_id = ? AND org_id = ? AND center_id = ? LIMIT 1 FOR UPDATE");
+        $admCheck->execute([$targetIpdId, $org_id, $center_id]);
+        $admRow = $admCheck->fetch(PDO::FETCH_ASSOC);
+        if (!$admRow) {
+            throw new RuntimeException('IPD admission not found.');
+        }
+        $patId = (int)$admRow['patient_id'];
 
-            $admStmt = $tenant_pdo->prepare("SELECT patient_id FROM ipd_admissions WHERE ipd_id = ? AND org_id = ? AND center_id = ? LIMIT 1");
-            $admStmt->execute([$ipd_id, $org_id, $center_id]);
-            if (!$admStmt->fetchColumn()) {
-                throw new RuntimeException('Invalid IPD admission.');
+        $tpa_insurer = trim((string)($postData['tpa_insurer'] ?? ''));
+        $policy_no   = trim((string)($postData['policy_no'] ?? ''));
+        $tpa_preauth = max(0, round((float)($postData['tpa_preauth_amount'] ?? 0), 2));
+        $bill_notes  = trim((string)($postData['bill_notes'] ?? ''));
+
+        $tenant_pdo->prepare("
+            INSERT INTO ipd_billing_meta (org_id, center_id, ipd_id, tpa_insurer, policy_no, tpa_preauth_amount, bill_notes, updated_by)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE
+                tpa_insurer = VALUES(tpa_insurer),
+                policy_no = VALUES(policy_no),
+                tpa_preauth_amount = VALUES(tpa_preauth_amount),
+                bill_notes = VALUES(bill_notes),
+                updated_by = VALUES(updated_by)
+        ")->execute([$org_id, $center_id, $targetIpdId, $tpa_insurer ?: null, $policy_no ?: null, $tpa_preauth, $bill_notes ?: null, $user_id]);
+
+        if (isset($postData['discount_type']) || isset($postData['discount_value'])) {
+            $type  = (($postData['discount_type'] ?? 'fixed') === 'percent') ? 'percent' : 'fixed';
+            $value = max(0, (float)($postData['discount_value'] ?? 0));
+            $reason = trim((string)($postData['discount_reason'] ?? ''));
+            if ($type === 'percent' && $value > 100) {
+                throw new RuntimeException('Percentage discount cannot exceed 100%.');
             }
+            $sumStmt = $tenant_pdo->prepare("SELECT COALESCE(SUM(amount), 0) FROM ipd_billing_services WHERE ipd_id = ? AND org_id = ? AND center_id = ? AND status = 1");
+            $sumStmt->execute([$targetIpdId, $org_id, $center_id]);
+            $gross = (float)$sumStmt->fetchColumn();
+            $value = min($value, $type === 'percent' ? 100 : $gross);
+            $discountAmount = $type === 'percent' ? round($gross * $value / 100, 2) : round(min($value, $gross), 2);
+
+            $oldDiscountStmt = $tenant_pdo->prepare("SELECT discount_type,discount_value,discount_amount,reason FROM ipd_billing_discounts WHERE org_id=? AND center_id=? AND ipd_id=? LIMIT 1 FOR UPDATE");
+            $oldDiscountStmt->execute([$org_id, $center_id, $targetIpdId]);
+            $oldDiscount = $oldDiscountStmt->fetch(PDO::FETCH_ASSOC) ?: null;
 
             $tenant_pdo->prepare("
-                INSERT INTO ipd_billing_meta (org_id, center_id, ipd_id, tpa_insurer, policy_no, tpa_preauth_amount, bill_notes, updated_by)
+                INSERT INTO ipd_billing_discounts (org_id, center_id, ipd_id, discount_type, discount_value, discount_amount, reason, created_by)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON DUPLICATE KEY UPDATE
-                    tpa_insurer = VALUES(tpa_insurer),
-                    policy_no = VALUES(policy_no),
-                    tpa_preauth_amount = VALUES(tpa_preauth_amount),
-                    bill_notes = VALUES(bill_notes),
-                    updated_by = VALUES(updated_by)
-            ")->execute([$org_id, $center_id, $ipd_id, $tpa_insurer ?: null, $policy_no ?: null, $tpa_preauth, $bill_notes ?: null, $user_id]);
+                    discount_type = VALUES(discount_type),
+                    discount_value = VALUES(discount_value),
+                    discount_amount = VALUES(discount_amount),
+                    reason = VALUES(reason),
+                    created_by = VALUES(created_by),
+                    updated_at = CURRENT_TIMESTAMP
+            ")->execute([$org_id, $center_id, $targetIpdId, $type, $value, $discountAmount, $reason, $user_id]);
 
-            $_SESSION['swal_success'] = 'TPA / Insurer & billing details updated.';
+            $discountChanges = [];
+            foreach (['discount_type' => $type, 'discount_value' => $value, 'discount_amount' => $discountAmount, 'reason' => $reason] as $f => $v) {
+                $ov = $oldDiscount[$f] ?? null;
+                if ($ov != $v) $discountChanges[] = ['field_name' => $f, 'old_value' => $ov, 'new_value' => $v];
+            }
+            if ($discountChanges) {
+                audit_log_event($tenant_pdo, [
+                    'org_id' => $org_id, 'center_id' => $center_id, 'user_id' => $user_id,
+                    'action_type' => $oldDiscount ? 'UPDATE' : 'INSERT',
+                    'module_name' => 'IPD BILLING', 'table_name' => 'ipd_billing_discounts',
+                    'record_id' => $targetIpdId, 'patient_id' => $patId, 'transaction_id' => $targetIpdId,
+                    'reason' => $reason !== '' ? $reason : 'IPD bill discount & TPA details saved',
+                    'changes' => $discountChanges
+                ]);
+            }
+        }
+    };
+
+    // ACTION: FINAL SAVE BILLING DETAILS (DISCOUNT + INSURANCE / TPA TOGETHER)
+    if (in_array($action, ['save_final_bill_details', 'save_tpa_meta', 'save_discount'], true) && $ipd_id > 0) {
+        try {
+            $tenant_pdo->beginTransaction();
+            his_ensure_ipd_bill_header($tenant_pdo, $org_id, $center_id, $ipd_id, $user_id);
+            $persistBillDiscountAndTpa($ipd_id, $_POST);
+            $tenant_pdo->commit();
+            $_SESSION['swal_success'] = 'Discount & Insurance / Billing details saved cleanly.';
             header('Location: ipd_billing.php?ipd_id=' . $ipd_id);
             exit;
         } catch (Throwable $e) {
+            if ($tenant_pdo->inTransaction()) $tenant_pdo->rollBack();
             $err = $e->getMessage();
         }
-    }
-
-    // ACTION: SAVE BILL-LEVEL DISCOUNT
-    if ($action === 'save_discount' && $ipd_id > 0) {
-        try {
-            $type = ($_POST['discount_type'] ?? 'fixed') === 'percent' ? 'percent' : 'fixed';
-            $value = max(0, (float)($_POST['discount_value'] ?? 0));
-            $reason = trim($_POST['discount_reason'] ?? '');
-
-            $patientCheck = $tenant_pdo->prepare("SELECT ipd_id, status FROM ipd_admissions WHERE ipd_id = ? AND org_id = ? AND center_id = ? LIMIT 1");
-            $patientCheck->execute([$ipd_id, $org_id, $center_id]);
-            $admission = $patientCheck->fetch(PDO::FETCH_ASSOC);
-            if (!$admission) {
-                throw new Exception('Invalid IPD patient.');
-            }
-            if ((int)$admission['status'] !== 1) {
-                throw new Exception('Discount can only be changed for an admitted patient.');
-            }
-
-            $sumStmt = $tenant_pdo->prepare("SELECT COALESCE(SUM(amount), 0) FROM ipd_billing_services WHERE ipd_id = ? AND org_id = ? AND center_id = ? AND status = 1");
-            $sumStmt->execute([$ipd_id, $org_id, $center_id]);
-            $gross = (float)$sumStmt->fetchColumn();
-            $discountAmount = $type === 'percent' ? ($gross * min($value, 100) / 100) : min($value, $gross);
-            if ($type === 'percent' && $value > 100) {
-                throw new Exception('Percentage discount cannot exceed 100%.');
-            }
-            $value = min($value, $type === 'percent' ? 100 : $gross);
-
-            $tenant_pdo->beginTransaction();
-            $discountPatientStmt=$tenant_pdo->prepare("SELECT patient_id FROM ipd_admissions WHERE ipd_id=? AND org_id=? AND center_id=? LIMIT 1");
-            $discountPatientStmt->execute([$ipd_id,$org_id,$center_id]);
-            $discountPatientId=(int)$discountPatientStmt->fetchColumn();
-            if($discountPatientId<=0) throw new RuntimeException('IPD admission not found for discount.');
-            $oldDiscountStmt=$tenant_pdo->prepare("SELECT discount_type,discount_value,discount_amount,reason FROM ipd_billing_discounts WHERE org_id=? AND center_id=? AND ipd_id=? LIMIT 1 FOR UPDATE");
-            $oldDiscountStmt->execute([$org_id,$center_id,$ipd_id]);
-            $oldDiscount=$oldDiscountStmt->fetch(PDO::FETCH_ASSOC) ?: null;
-            $save = $tenant_pdo->prepare("INSERT INTO ipd_billing_discounts (org_id, center_id, ipd_id, discount_type, discount_value, discount_amount, reason, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE discount_type = VALUES(discount_type), discount_value = VALUES(discount_value), discount_amount = VALUES(discount_amount), reason = VALUES(reason), created_by = VALUES(created_by), updated_at = CURRENT_TIMESTAMP");
-            $save->execute([$org_id, $center_id, $ipd_id, $type, $value, $discountAmount, $reason, $user_id]);
-            $discountChanges=[]; $newDiscount=['discount_type'=>$type,'discount_value'=>$value,'discount_amount'=>$discountAmount,'reason'=>$reason];
-            foreach($newDiscount as $f=>$v){$ov=$oldDiscount[$f]??null;if($ov!=$v)$discountChanges[]=['field_name'=>$f,'old_value'=>$ov,'new_value'=>$v];}
-            audit_log_event($tenant_pdo, ['org_id'=>$org_id,'center_id'=>$center_id,'user_id'=>$user_id,'action_type'=>$oldDiscount?'UPDATE':'INSERT','module_name'=>'IPD BILLING','table_name'=>'ipd_billing_discounts','record_id'=>$ipd_id,'patient_id'=>$discountPatientId,'transaction_id'=>$ipd_id,'reason'=>$reason!==''?$reason:'IPD bill discount saved','changes'=>$discountChanges]);
-            $tenant_pdo->commit();
-            $_SESSION['swal_success'] = 'Bill discount saved successfully.';
-            header('Location: ipd_billing.php?ipd_id=' . $ipd_id);
-            exit;
-        } catch (Throwable $e) { if($tenant_pdo->inTransaction())$tenant_pdo->rollBack(); $err = $e->getMessage(); }
     }
 
     // ACTION: DISCHARGE PATIENT
@@ -415,6 +425,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $oldStatusStmt=$tenant_pdo->prepare("SELECT status,discharge_date,patient_id,ipd_no FROM ipd_admissions WHERE ipd_id=? AND org_id=? AND center_id=? FOR UPDATE");
             $oldStatusStmt->execute([$ipd_id,$org_id,$center_id]); $oldStatus=$oldStatusStmt->fetch(PDO::FETCH_ASSOC);
             if(!$oldStatus) throw new RuntimeException('IPD admission not found for discharge.');
+
+            // Also persist any discount & insurance inputs on Final Discharge
+            if (isset($_POST['tpa_insurer']) || isset($_POST['policy_no']) || isset($_POST['tpa_preauth_amount']) || isset($_POST['discount_value'])) {
+                $persistBillDiscountAndTpa($ipd_id, $_POST);
+            }
+
             $tenant_pdo->prepare("UPDATE ipd_admissions SET status = 0, discharge_date = ? WHERE ipd_id = ? AND org_id = ? AND center_id = ?")
                        ->execute([$discharge_date, $ipd_id, $org_id, $center_id]);
             his_ensure_ipd_bill_header($tenant_pdo, $org_id, $center_id, $ipd_id, $user_id);
@@ -436,8 +452,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 $patients_list = [];
 try {
     $q = $tenant_pdo->prepare("
-        SELECT a.*, p.uhid, p.fullname, p.gender, p.age, bd.bed_no, r.room_no, r.category_id AS room_category_id,
-               rc.category_name AS room_category_name, d.full_name AS doctor_name, dept.dept_name
+        SELECT a.*, p.uhid, p.fullname, p.gender, p.age, bd.bed_no, r.id AS room_id, r.room_no, r.category_id AS room_category_id,
+               rc.category_name AS room_category_name, d.full_name AS doctor_name, dept.dept_name,
+               pc.category_name AS patient_category_name, pi.insurance_name AS admission_insurance_name
         FROM ipd_admissions a
         JOIN patient_master p ON p.patient_id = a.patient_id
         JOIN master_beds bd ON a.bed_id = bd.id
@@ -445,6 +462,8 @@ try {
         LEFT JOIN master_room_categories rc ON rc.id = r.category_id
         LEFT JOIN master_doctors d ON d.id = a.doctor_id
         LEFT JOIN master_departments dept ON dept.id = a.department_id
+        LEFT JOIN master_categories pc ON pc.id = a.category_id
+        LEFT JOIN insurance pi ON pi.id = a.insurance_id
         WHERE a.org_id = ? AND a.center_id = ? 
         ORDER BY a.status DESC, a.admission_date DESC 
         LIMIT 50
@@ -533,7 +552,8 @@ if ($selected_ipd_id > 0) {
             $center_id,
             (int)($selected['room_category_id'] ?? 0),
             (int)($selected['category_id'] ?? 0),
-            (int)($selected['insurance_id'] ?? 0)
+            (int)($selected['insurance_id'] ?? 0),
+            (int)($selected['room_id'] ?? 0)
         );
         $daily_ledger = his_get_ipd_daily_ledger($tenant_pdo, $org_id, $center_id, $selected_ipd_id);
         $head_totals  = his_get_ipd_charge_head_totals($tenant_pdo, $org_id, $center_id, $selected_ipd_id);
@@ -544,8 +564,27 @@ if ($selected_ipd_id > 0) {
                 break;
             }
         }
+
+        // Strict category-only insurances for this patient's selected admission category
+        $patient_category_id = (int)($selected['category_id'] ?? 0);
+        $patient_insurances = [];
+        if ($patient_category_id > 0) {
+            try {
+                $piStmt = $tenant_pdo->prepare("
+                    SELECT id, insurance_name
+                    FROM insurance
+                    WHERE org_id = ? AND category_id = ? AND status = 1
+                      AND insurance_name IS NOT NULL AND insurance_name != ''
+                    ORDER BY insurance_name ASC
+                ");
+                $piStmt->execute([$org_id, $patient_category_id]);
+                $patient_insurances = $piStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            } catch (Throwable $e) {}
+        }
     }
 }
+
+$patient_insurances = $patient_insurances ?? [];
 
 $charge_heads_map   = his_ipd_charge_heads();
 $ipd_charge_catalog = $ipd_charge_catalog ?? [];
@@ -728,6 +767,12 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                                     <input type="hidden" name="billing_action" value="discharge_patient">
                                     <input type="hidden" name="ipd_id" value="<?= $selected_ipd_id ?>">
                                     <input type="hidden" name="discharge_due_note" id="discharge_due_note" value="">
+                                    <input type="hidden" name="discount_type" id="dc_discount_type" value="">
+                                    <input type="hidden" name="discount_value" id="dc_discount_value" value="">
+                                    <input type="hidden" name="discount_reason" id="dc_discount_reason" value="">
+                                    <input type="hidden" name="tpa_insurer" id="dc_tpa_insurer" value="">
+                                    <input type="hidden" name="policy_no" id="dc_policy_no" value="">
+                                    <input type="hidden" name="tpa_preauth_amount" id="dc_tpa_preauth_amount" value="">
                                 </form>
                             <?php endif; ?>
                         </div>
@@ -735,30 +780,23 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
 
                     <!-- FINANCIAL SUMMARY BOXES (HIDDEN IN PRINT) -->
                     <div class="row g-2 mb-3 bill-summary-container">
-                        <div class="col-md col-6"><div class="bill-summary-box text-center"><div class="text-muted small fw-bold mb-1">SUBTOTAL</div><div class="bill-val text-dark">₹<?= number_format($total_charges, 2) ?></div></div></div>
-                        <div class="col-md col-6"><div class="bill-summary-box text-center"><div class="text-muted small fw-bold mb-1">DISCOUNT</div><div class="bill-val text-warning">₹<?= number_format($discount_amount, 2) ?></div></div></div>
+                        <div class="col-md col-6"><div class="bill-summary-box text-center"><div class="text-muted small fw-bold mb-1">SUBTOTAL</div><div class="bill-val text-dark" id="sumBoxSubtotal">₹<?= number_format($total_charges, 2) ?></div></div></div>
+                        <div class="col-md col-6"><div class="bill-summary-box text-center"><div class="text-muted small fw-bold mb-1">DISCOUNT</div><div class="bill-val text-warning" id="sumBoxDiscount">₹<?= number_format($discount_amount, 2) ?></div></div></div>
                         <div class="col-md col-6">
                             <div class="bill-summary-box text-center">
                                 <div class="text-muted small fw-bold mb-1">NET PAID</div>
-                                <div class="bill-val text-success">₹<?= number_format($net_paid, 2) ?></div>
+                                <div class="bill-val text-success" id="sumBoxNetPaid">₹<?= number_format($net_paid, 2) ?></div>
                                 <div class="text-muted keep-case" style="font-size:10px;">
                                     Paid: ₹<?= number_format($total_paid, 2) ?><?= $total_refunded > 0 ? ' | Ref: ₹' . number_format($total_refunded, 2) : '' ?>
                                 </div>
                             </div>
                         </div>
-                        <div class="col-md col-6"><div class="bill-summary-box text-center"><div class="text-muted small fw-bold mb-1">TPA APPROVED</div><div class="bill-val text-info">₹<?= number_format($tpa_preauth, 2) ?></div></div></div>
+                        <div class="col-md col-6"><div class="bill-summary-box text-center"><div class="text-muted small fw-bold mb-1">TPA APPROVED</div><div class="bill-val text-info" id="sumBoxTpa">₹<?= number_format($tpa_preauth, 2) ?></div></div></div>
                         <div class="col-md col-12">
-                            <?php if ($refundable_amount > 0): ?>
-                                <div class="bill-summary-box text-center border-success bg-success-subtle">
-                                    <div class="text-success small fw-bold mb-1">REFUNDABLE TO PATIENT</div>
-                                    <div class="bill-val text-success">₹<?= number_format($refundable_amount, 2) ?></div>
-                                </div>
-                            <?php else: ?>
-                                <div class="bill-summary-box text-center border-primary bg-primary-subtle">
-                                    <div class="text-primary small fw-bold mb-1">BALANCE PAYABLE</div>
-                                    <div class="bill-val <?= $balance_due > 0 ? 'text-danger' : 'text-success' ?>">₹<?= number_format($balance_due, 2) ?></div>
-                                </div>
-                            <?php endif; ?>
+                            <div class="bill-summary-box text-center <?= $refundable_amount > 0 ? 'border-success bg-success-subtle' : 'border-primary bg-primary-subtle' ?>" id="sumBoxBalanceCard">
+                                <div class="<?= $refundable_amount > 0 ? 'text-success' : 'text-primary' ?> small fw-bold mb-1" id="sumBoxBalanceLabel"><?= $refundable_amount > 0 ? 'REFUNDABLE TO PATIENT' : 'BALANCE PAYABLE' ?></div>
+                                <div class="bill-val <?= $refundable_amount > 0 ? 'text-success' : ($balance_due > 0 ? 'text-danger' : 'text-success') ?>" id="sumBoxBalanceVal">₹<?= number_format($refundable_amount > 0 ? $refundable_amount : $balance_due, 2) ?></div>
+                            </div>
                         </div>
                     </div>
 
@@ -898,43 +936,80 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                     </div>
 
                     <?php if($is_admitted): ?>
-                    <!-- DISCOUNT & TPA DETAILS -->
-                    <div class="row g-2 mb-3 add-charge-section print-hide">
-                        <div class="col-lg-6">
-                            <div class="card border shadow-none h-100">
-                                <div class="card-header bg-light py-2 px-3 border-bottom"><h6 class="mb-0 fw-bold text-dark small"><i class="bi bi-percent text-warning me-2"></i>BILL DISCOUNT</h6></div>
-                                <div class="card-body p-2">
-                                    <form method="POST">
-                                        <input type="hidden" name="billing_action" value="save_discount">
-                                        <input type="hidden" name="ipd_id" value="<?= $selected_ipd_id ?>">
+                    <!-- UNIFIED FINAL BILL ADJUSTMENTS (DISCOUNT + CATEGORY-FILTERED INSURANCE — SAVES TOGETHER ON FINAL SAVE / DISCHARGE) -->
+                    <?php
+                        $currentInsurerVal = trim((string)($bill_meta['tpa_insurer'] ?? ($selected['admission_insurance_name'] ?? '')));
+                        $patientCatBadge   = trim((string)($selected['patient_category_name'] ?? 'Self-Pay / Cash'));
+                    ?>
+                    <form method="POST" id="finalBillDetailsForm" class="mb-3 add-charge-section print-hide">
+                        <input type="hidden" name="billing_action" value="save_final_bill_details">
+                        <input type="hidden" name="ipd_id" value="<?= $selected_ipd_id ?>">
+                        <div class="row g-2">
+                            <div class="col-lg-6">
+                                <div class="card border shadow-none h-100">
+                                    <div class="card-header bg-light py-2 px-3 border-bottom">
+                                        <h6 class="mb-0 fw-bold text-dark small"><i class="bi bi-percent text-warning me-2"></i>BILL DISCOUNT</h6>
+                                    </div>
+                                    <div class="card-body p-2">
                                         <div class="row g-2 align-items-end">
-                                            <div class="col-4"><label class="form-label small fw-bold mb-1">TYPE</label><select name="discount_type" id="discount_type" class="form-select compact-input"><option value="percent" <?= ($discount_data['discount_type'] ?? '') === 'percent' ? 'selected' : '' ?>>%</option><option value="fixed" <?= ($discount_data['discount_type'] ?? 'fixed') === 'fixed' ? 'selected' : '' ?>>₹</option></select></div>
-                                            <div class="col-3"><label class="form-label small fw-bold mb-1">VALUE</label><input type="number" name="discount_value" class="form-control compact-input" min="0" step="0.01" value="<?= htmlspecialchars((string)($discount_data['discount_value'] ?? '0')) ?>" required></div>
-                                            <div class="col-5"><label class="form-label small fw-bold mb-1">REASON</label><input type="text" name="discount_reason" class="form-control compact-input" maxlength="255" placeholder="REASON" value="<?= htmlspecialchars($discount_data['reason'] ?? '', ENT_QUOTES) ?>"></div>
-                                            <div class="col-12"><button type="submit" class="btn btn-warning compact-input w-100 fw-bold">SAVE DISCOUNT</button></div>
+                                            <div class="col-4">
+                                                <label class="form-label small fw-bold mb-1">TYPE</label>
+                                                <select name="discount_type" id="discount_type" class="form-select compact-input" onchange="recalcLiveBillPreview()">
+                                                    <option value="percent" <?= ($discount_data['discount_type'] ?? '') === 'percent' ? 'selected' : '' ?>>%</option>
+                                                    <option value="fixed" <?= ($discount_data['discount_type'] ?? 'fixed') === 'fixed' ? 'selected' : '' ?>>₹</option>
+                                                </select>
+                                            </div>
+                                            <div class="col-3">
+                                                <label class="form-label small fw-bold mb-1">VALUE</label>
+                                                <input type="number" name="discount_value" id="discount_value" class="form-control compact-input" min="0" step="0.01" value="<?= htmlspecialchars((string)($discount_data['discount_value'] ?? '0')) ?>" oninput="recalcLiveBillPreview()" required>
+                                            </div>
+                                            <div class="col-5">
+                                                <label class="form-label small fw-bold mb-1">REASON</label>
+                                                <input type="text" name="discount_reason" id="discount_reason" class="form-control compact-input" maxlength="255" placeholder="REASON" value="<?= htmlspecialchars($discount_data['reason'] ?? '', ENT_QUOTES) ?>">
+                                            </div>
                                         </div>
-                                    </form>
+                                    </div>
                                 </div>
                             </div>
-                        </div>
-                        <div class="col-lg-6">
-                            <div class="card border shadow-none h-100">
-                                <div class="card-header bg-light py-2 px-3 border-bottom"><h6 class="mb-0 fw-bold text-dark small"><i class="bi bi-shield-check text-info me-2"></i>TPA / INSURER &amp; PRE-AUTH</h6></div>
-                                <div class="card-body p-2">
-                                    <form method="POST">
-                                        <input type="hidden" name="billing_action" value="save_tpa_meta">
-                                        <input type="hidden" name="ipd_id" value="<?= $selected_ipd_id ?>">
+                            <div class="col-lg-6">
+                                <div class="card border shadow-none h-100">
+                                    <div class="card-header bg-light py-2 px-3 border-bottom d-flex justify-content-between align-items-center">
+                                        <h6 class="mb-0 fw-bold text-dark small"><i class="bi bi-shield-check text-info me-2"></i>TPA / INSURER &amp; PRE-AUTH</h6>
+                                        <span class="badge bg-primary-subtle text-primary border" style="font-size:9px;">CAT: <?= htmlspecialchars($patientCatBadge) ?></span>
+                                    </div>
+                                    <div class="card-body p-2">
                                         <div class="row g-2 align-items-end">
-                                            <div class="col-5"><label class="form-label small fw-bold mb-1">TPA / INSURER</label><input type="text" name="tpa_insurer" class="form-control compact-input keep-case" placeholder="e.g. Star Health / Self-Pay" value="<?= htmlspecialchars((string)($bill_meta['tpa_insurer'] ?? '')) ?>"></div>
-                                            <div class="col-4"><label class="form-label small fw-bold mb-1">POLICY NO.</label><input type="text" name="policy_no" class="form-control compact-input keep-case" placeholder="POL-994812" value="<?= htmlspecialchars((string)($bill_meta['policy_no'] ?? '')) ?>"></div>
-                                            <div class="col-3"><label class="form-label small fw-bold mb-1">PRE-AUTH (₹)</label><input type="number" name="tpa_preauth_amount" class="form-control compact-input" min="0" step="0.01" value="<?= htmlspecialchars((string)($bill_meta['tpa_preauth_amount'] ?? '0')) ?>"></div>
-                                            <div class="col-12"><button type="submit" class="btn btn-info text-white compact-input w-100 fw-bold">SAVE TPA / PRE-AUTH</button></div>
+                                            <div class="col-5">
+                                                <label class="form-label small fw-bold mb-1">INSURANCE (CATEGORY ONLY)</label>
+                                                <select name="tpa_insurer" id="tpa_insurer" class="form-select compact-input keep-case">
+                                                    <option value="">-- Self-Pay / No Insurance --</option>
+                                                    <?php foreach ($patient_insurances as $pi): ?>
+                                                        <?php $piName = (string)$pi['insurance_name']; ?>
+                                                        <option value="<?= htmlspecialchars($piName, ENT_QUOTES) ?>" <?= strcasecmp($currentInsurerVal, $piName) === 0 ? 'selected' : '' ?>>
+                                                            <?= htmlspecialchars($piName) ?>
+                                                        </option>
+                                                    <?php endforeach; ?>
+                                                </select>
+                                            </div>
+                                            <div class="col-4">
+                                                <label class="form-label small fw-bold mb-1">POLICY NO.</label>
+                                                <input type="text" name="policy_no" id="policy_no" class="form-control compact-input keep-case" placeholder="Enter Policy No." value="<?= htmlspecialchars((string)($bill_meta['policy_no'] ?? '')) ?>">
+                                            </div>
+                                            <div class="col-3">
+                                                <label class="form-label small fw-bold mb-1">PRE-AUTH (₹)</label>
+                                                <input type="number" name="tpa_preauth_amount" id="tpa_preauth_amount" class="form-control compact-input" min="0" step="0.01" value="<?= htmlspecialchars((string)($bill_meta['tpa_preauth_amount'] ?? '0')) ?>" oninput="recalcLiveBillPreview()">
+                                            </div>
                                         </div>
-                                    </form>
+                                    </div>
                                 </div>
                             </div>
+                            <div class="col-12 d-flex justify-content-end">
+                                <button type="submit" class="btn btn-primary btn-sm fw-bold px-4">
+                                    <i class="bi bi-check2-circle me-1"></i> FINAL SAVE (DISCOUNT &amp; INSURANCE)
+                                </button>
+                            </div>
                         </div>
-                    </div>
+                    </form>
 
                     <!-- ADD NEW SERVICE / PARTICULARS CHARGE -->
                     <div class="card border shadow-none mb-3 add-charge-section print-hide">
@@ -960,36 +1035,27 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                                         <label class="form-label" style="font-size:9px; font-weight:800;">DATE</label>
                                         <input type="date" name="service_date" class="form-control compact-input fw-bold" value="<?= date('Y-m-d') ?>" required>
                                     </div>
-                                    <div class="col-md-4">
-                                        <label class="form-label" style="font-size:9px; font-weight:800;">IPD TARIFF ITEM (BED / NURSING / O2 / AUTO-RATE)</label>
-                                        <select id="add_tariff_charge_id" class="form-select compact-input border-primary fw-semibold" onchange="onIpdTariffPick(this)">
-                                            <option value="">-- SELECT IPD CHARGE / CUSTOM --</option>
+                                    <div class="col-md-6">
+                                        <label class="form-label" style="font-size:9px; font-weight:800;">SERVICE / IPD TARIFF ITEM (AUTO-RATE BY ROOM / CATEGORY / INSURANCE)</label>
+                                        <select name="service_id" id="add_service_id" class="form-select compact-input border-primary fw-semibold" onchange="onIpdTariffPick(this)">
+                                            <option value="">-- SELECT SERVICE / CUSTOM ENTRY --</option>
                                             <?php foreach ($ipd_charge_catalog as $ci): ?>
-                                                <option value="<?= (int)$ci['charge_id'] ?>"
+                                                <option value="<?= (int)$ci['service_id'] ?>"
                                                         data-head="<?= htmlspecialchars($ci['charge_head'], ENT_QUOTES) ?>"
                                                         data-name="<?= htmlspecialchars($ci['charge_name'], ENT_QUOTES) ?>"
                                                         data-unit="<?= htmlspecialchars($ci['unit_label'], ENT_QUOTES) ?>"
                                                         data-rate="<?= htmlspecialchars((string)$ci['rate'], ENT_QUOTES) ?>"
                                                         data-source="<?= htmlspecialchars($ci['source'], ENT_QUOTES) ?>">
-                                                    <?= htmlspecialchars($ci['charge_name'] . ' — ₹' . number_format((float)$ci['rate'], 2) . ' / ' . $ci['unit_label']) ?>
+                                                    <?= htmlspecialchars($ci['charge_name'] . ($ci['rate'] > 0 ? (' — ₹' . number_format((float)$ci['rate'], 2) . ' / ' . $ci['unit_label']) : '')) ?>
                                                 </option>
                                             <?php endforeach; ?>
                                         </select>
                                     </div>
-                                    <div class="col-md-3">
+                                    <div class="col-md-4">
                                         <label class="form-label" style="font-size:9px; font-weight:800;">CHARGE HEAD</label>
                                         <select name="charge_head" id="add_charge_head" class="form-select compact-input">
                                             <?php foreach ($charge_heads_map as $hk => $hl): ?>
                                                 <option value="<?= htmlspecialchars($hk) ?>" <?= $hk === 'MANUAL' ? 'selected' : '' ?>><?= htmlspecialchars($hl) ?></option>
-                                            <?php endforeach; ?>
-                                        </select>
-                                    </div>
-                                    <div class="col-md-3">
-                                        <label class="form-label" style="font-size:9px; font-weight:800;">DOCTOR SERVICE (OPTIONAL)</label>
-                                        <select name="service_id" id="add_service_id" class="form-select compact-input" onchange="onMasterServicePick(this)">
-                                            <option value="">-- CUSTOM / NONE --</option>
-                                            <?php foreach($master_services as $ms): ?>
-                                                <option value="<?= $ms['id'] ?>"><?= htmlspecialchars($ms['service_name']) ?></option>
                                             <?php endforeach; ?>
                                         </select>
                                     </div>
@@ -1280,7 +1346,7 @@ function onIpdTariffPick(sel) {
 }
 
 function autoFillBedRent(item, stayDays) {
-    const tariffSel = document.getElementById('add_tariff_charge_id');
+    const srvSel    = document.getElementById('add_service_id');
     const headSel   = document.getElementById('add_charge_head');
     const partEl    = document.getElementById('add_particulars');
     const qtyEl     = document.getElementById('calc_qty');
@@ -1288,7 +1354,7 @@ function autoFillBedRent(item, stayDays) {
     const rateEl    = document.getElementById('calc_rate');
     const hint      = document.getElementById('tariffRateHint');
 
-    if (tariffSel) tariffSel.value = String(item.charge_id || '');
+    if (srvSel && item.service_id) srvSel.value = String(item.service_id);
     if (headSel) headSel.value = item.charge_head || 'ROOM';
     if (partEl) partEl.value = item.charge_name || 'BED RENT';
     if (qtyEl) qtyEl.value = String(Math.max(1, Number(stayDays || 1)));
@@ -1319,20 +1385,95 @@ function fillSuggestedPayAmount(amt, txType) {
     recalcPaySplitTotal();
 }
 
+function getLiveFinancialNumbers() {
+    const gross = <?= json_encode(round($total_charges, 2)) ?>;
+    const netPaid = <?= json_encode(round($net_paid, 2)) ?>;
+    const discTypeEl = document.getElementById('discount_type');
+    const discValEl  = document.getElementById('discount_value');
+    const tpaPreEl   = document.getElementById('tpa_preauth_amount');
+
+    let discAmt = <?= json_encode(round($discount_amount, 2)) ?>;
+    if (discTypeEl && discValEl) {
+        const dt = discTypeEl.value === 'percent' ? 'percent' : 'fixed';
+        let dv = Math.max(0, parseFloat(discValEl.value || '0') || 0);
+        if (dt === 'percent') {
+            dv = Math.min(100, dv);
+            discAmt = Number((gross * dv / 100).toFixed(2));
+        } else {
+            discAmt = Number(Math.min(gross, dv).toFixed(2));
+        }
+    }
+    const tpaPre = tpaPreEl ? Math.max(0, parseFloat(tpaPreEl.value || '0') || 0) : <?= json_encode(round($tpa_preauth, 2)) ?>;
+    const rawBal = Number((Math.max(0, gross - discAmt) - netPaid - tpaPre).toFixed(2));
+    return {
+        gross,
+        discAmt,
+        tpaPre,
+        netPaid,
+        balanceDue: Math.max(0, rawBal),
+        refundable: rawBal < 0 ? Math.abs(rawBal) : 0
+    };
+}
+
+function syncBillMetaToDischargeForm() {
+    const pairs = [
+        ['discount_type', 'dc_discount_type'],
+        ['discount_value', 'dc_discount_value'],
+        ['discount_reason', 'dc_discount_reason'],
+        ['tpa_insurer', 'dc_tpa_insurer'],
+        ['policy_no', 'dc_policy_no'],
+        ['tpa_preauth_amount', 'dc_tpa_preauth_amount'],
+    ];
+    pairs.forEach(([srcId, dstId]) => {
+        const src = document.getElementById(srcId);
+        const dst = document.getElementById(dstId);
+        if (src && dst) dst.value = src.value;
+    });
+}
+
+function recalcLiveBillPreview() {
+    const nums = getLiveFinancialNumbers();
+    const fmt = n => '₹' + Number(n || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const dEl = document.getElementById('sumBoxDiscount');
+    const tEl = document.getElementById('sumBoxTpa');
+    const bCard = document.getElementById('sumBoxBalanceCard');
+    const bLbl  = document.getElementById('sumBoxBalanceLabel');
+    const bVal  = document.getElementById('sumBoxBalanceVal');
+    if (dEl) dEl.textContent = fmt(nums.discAmt);
+    if (tEl) tEl.textContent = fmt(nums.tpaPre);
+    if (bVal && bLbl && bCard) {
+        if (nums.refundable > 0) {
+            bLbl.textContent = 'REFUNDABLE TO PATIENT';
+            bLbl.className = 'text-success small fw-bold mb-1';
+            bVal.textContent = fmt(nums.refundable);
+            bVal.className = 'bill-val text-success';
+            bCard.className = 'bill-summary-box text-center border-success bg-success-subtle';
+        } else {
+            bLbl.textContent = 'BALANCE PAYABLE';
+            bLbl.className = 'text-primary small fw-bold mb-1';
+            bVal.textContent = fmt(nums.balanceDue);
+            bVal.className = 'bill-val ' + (nums.balanceDue > 0 ? 'text-danger' : 'text-success');
+            bCard.className = 'bill-summary-box text-center border-primary bg-primary-subtle';
+        }
+    }
+    syncBillMetaToDischargeForm();
+}
+
 function onPayTxTypeChange() {
     const txType = document.getElementById('pay_tx_type')?.value || '';
-    const dueAmt = <?= json_encode(round($balance_due, 2)) ?>;
-    const refAmt = <?= json_encode(round($refundable_amount, 2)) ?>;
-    if (txType === 'FINAL_SETTLEMENT' && dueAmt > 0) {
-        fillSuggestedPayAmount(dueAmt, 'FINAL_SETTLEMENT');
-    } else if (txType === 'REFUND' && refAmt > 0) {
-        fillSuggestedPayAmount(refAmt, 'REFUND');
+    const nums = getLiveFinancialNumbers();
+    if (txType === 'FINAL_SETTLEMENT' && nums.balanceDue > 0) {
+        fillSuggestedPayAmount(nums.balanceDue, 'FINAL_SETTLEMENT');
+    } else if (txType === 'REFUND' && nums.refundable > 0) {
+        fillSuggestedPayAmount(nums.refundable, 'REFUND');
     }
 }
 
 window.confirmDischarge = function() {
-    const balanceDue = <?= json_encode(round($balance_due, 2)) ?>;
-    const refundable = <?= json_encode(round($refundable_amount, 2)) ?>;
+    syncBillMetaToDischargeForm();
+    const nums = getLiveFinancialNumbers();
+    const balanceDue = nums.balanceDue;
+    const refundable = nums.refundable;
 
     if (balanceDue > 0) {
         Swal.fire({
