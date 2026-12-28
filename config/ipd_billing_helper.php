@@ -1088,6 +1088,41 @@ if (!function_exists('his_resolve_ipd_service_rate')) {
         ]);
         $tariff = $tSt->fetch(PDO::FETCH_ASSOC);
 
+        // Fallback when admission has no category assigned (category_id = 0/NULL) or
+        // when no exact category/insurance match was found: pick the closest active
+        // room/wildcard tariff rather than defaulting straight to Rs. 0.00.
+        if (!$tariff) {
+            $fbSql = "
+                SELECT rate, charge_head, unit_label, room_category_id, room_id, category_id, insurance_id
+                FROM ipd_charge_tariff_master
+                WHERE org_id = ? AND (center_id = ? OR center_id = 0) AND service_id = ? AND status = 1
+                  AND (room_id IS NULL OR room_id = 0 OR room_id = ?)
+                  AND (room_category_id IS NULL OR room_category_id = 0 OR room_category_id = ?)
+            ";
+            $fbParams = [$orgId, $centerId, $serviceId, $roomId, $roomCategoryId];
+            if ($categoryId > 0) {
+                $fbSql .= " AND (category_id IS NULL OR category_id = 0 OR category_id = ?)";
+                $fbParams[] = $categoryId;
+            }
+            $fbSql .= "
+                ORDER BY
+                    ((CASE WHEN room_id IS NOT NULL AND room_id = ? THEN 16 ELSE 0 END)
+                   + (CASE WHEN room_category_id IS NOT NULL AND room_category_id = ? THEN 8 ELSE 0 END)
+                   + (CASE WHEN insurance_id IS NULL OR insurance_id = 0 THEN 4 WHEN insurance_id = ? THEN 2 ELSE 0 END)
+                   + (CASE WHEN category_id IS NULL OR category_id = 0 THEN 2 WHEN category_id = ? THEN 1 ELSE 0 END)) DESC,
+                    tariff_id DESC
+                LIMIT 1
+            ";
+            $fbParams[] = $roomId;
+            $fbParams[] = $roomCategoryId;
+            $fbParams[] = $insuranceId;
+            $fbParams[] = $categoryId;
+
+            $fbSt = $pdo->prepare($fbSql);
+            $fbSt->execute($fbParams);
+            $tariff = $fbSt->fetch(PDO::FETCH_ASSOC);
+        }
+
         $uName = strtoupper((string)$srv['service_name']);
         $inferredHead = 'MANUAL';
         if (strpos($uName, 'ROOM') !== false || strpos($uName, 'BED') !== false || strpos($uName, 'WARD') !== false) {
