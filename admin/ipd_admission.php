@@ -3,12 +3,18 @@
 $page_title = "IPD Admission & Live Bed Dashboard";
 require_once __DIR__ . '/../config/tenant_db.php';
 require_once __DIR__ . '/../config/alerts.php';
-require_once __DIR__ . '/../config/audit_helper.php'; 
+require_once __DIR__ . '/../config/audit_helper.php';
+require_once __DIR__ . '/../config/ipd_billing_helper.php';
 
 if (session_status() === PHP_SESSION_NONE) session_start();
 $org_id = (int)($_SESSION['org_id'] ?? 1);
 $center_id = (int)($_SESSION['center_id'] ?? 1);
 $created_by = (int)($_SESSION['user_id'] ?? 1);
+
+try {
+    his_ensure_ipd_financial_schema($tenant_pdo);
+    his_migrate_legacy_ipd_advances($tenant_pdo, $org_id, $center_id);
+} catch (Throwable $ignored) {}
 
 // BED TRANSFER: keep admission active and preserve a complete movement history.
 try {
@@ -141,17 +147,24 @@ if (isset($_GET['action']) && $_GET['action'] === 'print' && isset($_GET['ipd_id
 
     if (!$adm) die("Admission Record Not Found.");
     $hospital_name = $_SESSION['org_name'] ?? 'HOSPITAL NAME';
+    $fin_summary = his_get_ipd_financial_summary($tenant_pdo, $org_id, $center_id, $ipd_id);
+    $adm_payments = array_values(array_filter($fin_summary['payments'] ?? [], static fn($r) => ($r['status'] ?? '') === 'ACTIVE'));
+    $first_receipt = !empty($adm_payments) ? $adm_payments[0]['receipt_no'] : ($adm['receipt_no'] ?? '-');
+    $adm_discount = $fin_summary['discount_data'] ?? null;
+    $print_doc_title = preg_replace('/\s+/', '_', preg_replace('/[\/\\\\:*?"<>|]+/', '-', trim((string)$adm['fullname']) . '_' . trim((string)$adm['ipd_no']) . '_' . trim((string)$adm['uhid'])));
+    $return_to_bed = isset($_GET['back']) && $_GET['back'] === 'dashboard';
     ?>
     <!DOCTYPE html>
     <html lang="en">
     <head>
         <meta charset="UTF-8">
-        <title>IPD Admission - <?= htmlspecialchars($adm['ipd_no']) ?></title>
+        <title><?= htmlspecialchars($print_doc_title ?: ('IPD Admission - ' . $adm['ipd_no'])) ?></title>
         <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
         <style>
-            body { font-family: Arial, sans-serif; font-size: 12px; text-transform: uppercase; background: #fff; color: #000; }
+            @page { margin: 0; size: A4 portrait; }
+            body { font-family: Arial, sans-serif; font-size: 12px; text-transform: uppercase; background: #fff; color: #000; padding: 14mm; }
             .print-container { max-width: 800px; margin: 0 auto; padding: 20px; }
-            .header { text-align: center; border-bottom: 2px solid #000; padding-bottom: 10px; margin-bottom: 20px; }
+            .header { text-align: center; border-bottom: 2px solid #000; padding-bottom: 10px; margin-bottom: 20px; position: relative; }
             .header h3 { margin: 0; font-weight: bold; font-size: 20px; }
             .section-title { font-weight: bold; border-bottom: 1px solid #ccc; padding-bottom: 5px; margin: 15px 0 10px; }
             .info-table { width: 100%; margin-bottom: 15px; }
@@ -160,15 +173,19 @@ if (isset($_GET['action']) && $_GET['action'] === 'print' && isset($_GET['ipd_id
             @media print { .no-print { display: none !important; } }
         </style>
     </head>
-    <body onload="window.print()">
+    <body onload="triggerReceiptPrint()">
         <div class="print-container border">
-            <div class="text-end mb-2 no-print">
-                <button onclick="window.print()" class="btn btn-dark btn-sm fw-bold">PRINT FORM</button>
-                <button onclick="window.close()" class="btn btn-secondary btn-sm fw-bold">CLOSE</button>
+            <div class="d-flex justify-content-between align-items-center mb-2 no-print">
+                <a href="ipd_admission.php#nav-dashboard" class="btn btn-primary btn-sm fw-bold">BACK TO BED DASHBOARD</a>
+                <div>
+                    <button onclick="triggerReceiptPrint()" class="btn btn-dark btn-sm fw-bold">PRINT RECEIPT</button>
+                    <button onclick="returnToBedDashboard()" class="btn btn-secondary btn-sm fw-bold">CLOSE</button>
+                </div>
             </div>
             <div class="header">
                 <h3><?= htmlspecialchars($hospital_name) ?></h3>
                 <div class="mt-1 fw-bold text-secondary">IPD ADMISSION RECORD & ADVANCE RECEIPT</div>
+                <div style="font-size:10px; color:#555; margin-top:4px;">PRINTED ON: <span id="admPrintTime"><?= date('d-M-Y h:i A') ?></span></div>
             </div>
             <table class="info-table">
                 <tr>
@@ -199,21 +216,80 @@ if (isset($_GET['action']) && $_GET['action'] === 'print' && isset($_GET['ipd_id
                     <td class="lbl">INSURANCE / PROVIDER:</td><td><?= htmlspecialchars($adm['insurance_name'] ?? 'CASH / BASE (NO INSURANCE)') ?></td>
                 </tr>
             </table>
-            <div class="section-title">ADVANCE DEPOSIT RECEIPT</div>
+            <div class="section-title">ADVANCE & PAYMENT RECEIPTS</div>
             <table class="info-table">
                 <tr>
-                    <td class="lbl">RECEIPT NO:</td><td><?= htmlspecialchars($adm['receipt_no']) ?></td>
-                    <td class="lbl">ADVANCE PAID:</td><td class="fw-bold fs-5">Rs. <?= number_format($adm['advance_paid'], 2) ?></td>
+                    <td class="lbl">LATEST RECEIPT NO:</td><td><?= htmlspecialchars((string)$first_receipt) ?></td>
+                    <td class="lbl">NET PAID AMOUNT:</td><td class="fw-bold fs-5">Rs. <?= number_format((float)$fin_summary['net_paid'], 2) ?></td>
                 </tr>
                 <tr>
-                    <td class="lbl">PAYMENT MODE:</td><td colspan="3"><?= htmlspecialchars($adm['payment_mode']) ?></td>
+                    <td class="lbl">PAYMENT SUMMARY:</td><td colspan="3"><?= htmlspecialchars(!empty($adm_payments) ? $adm_payments[0]['mode_summary'] : (string)$adm['payment_mode']) ?></td>
                 </tr>
+                <?php if ($adm_discount && (float)$adm_discount['discount_value'] > 0): ?>
+                <tr>
+                    <td class="lbl">BILL DISCOUNT:</td>
+                    <td colspan="3" class="fw-bold">
+                        <?= $adm_discount['discount_type'] === 'percent' ? htmlspecialchars((string)$adm_discount['discount_value']) . '%' : ('Rs. ' . number_format((float)$adm_discount['discount_value'], 2)) ?>
+                        <?= !empty($adm_discount['reason']) ? ' (' . htmlspecialchars($adm_discount['reason']) . ')' : '' ?>
+                    </td>
+                </tr>
+                <?php endif; ?>
             </table>
+            <?php if (!empty($adm_payments)): ?>
+            <table class="table table-bordered table-sm mb-3" style="font-size:11px;">
+                <thead class="table-light">
+                    <tr>
+                        <th>Receipt No.</th>
+                        <th>Date / Time</th>
+                        <th>Type</th>
+                        <th>Mode Breakup</th>
+                        <th class="text-end">Amount (Rs.)</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <?php foreach ($adm_payments as $pr): ?>
+                    <tr>
+                        <td class="fw-bold"><?= htmlspecialchars($pr['receipt_no']) ?></td>
+                        <td><?= date('d-M-Y h:i A', strtotime($pr['payment_date'])) ?></td>
+                        <td><?= htmlspecialchars(his_ipd_tx_type_label((string)$pr['transaction_type'])) ?></td>
+                        <td><?= htmlspecialchars($pr['mode_summary']) ?></td>
+                        <td class="text-end fw-bold"><?= $pr['transaction_type'] === 'REFUND' ? '-' : '' ?>Rs. <?= number_format((float)$pr['total_amount'], 2) ?></td>
+                    </tr>
+                    <?php endforeach; ?>
+                </tbody>
+            </table>
+            <?php endif; ?>
             <div class="row mt-5 pt-5">
                 <div class="col-6 text-center"><hr style="width: 70%; margin: auto; border-color: #000;"><div class="mt-2 fw-bold text-muted" style="font-size: 10px;">SIGNATURE OF PATIENT / RELATIVE</div></div>
                 <div class="col-6 text-center"><hr style="width: 70%; margin: auto; border-color: #000;"><div class="mt-2 fw-bold text-muted" style="font-size: 10px;">AUTHORIZED SIGNATORY</div></div>
             </div>
         </div>
+        <script>
+            const RETURN_TO_DASHBOARD = <?= $return_to_bed ? 'true' : 'false' ?>;
+            function triggerReceiptPrint() {
+                const now = new Date();
+                const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+                let h = now.getHours();
+                const ampm = h >= 12 ? 'PM' : 'AM';
+                h = h % 12 || 12;
+                const ts = String(now.getDate()).padStart(2, '0') + '-' + months[now.getMonth()] + '-' + now.getFullYear()
+                    + ' ' + String(h).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0') + ' ' + ampm;
+                const el = document.getElementById('admPrintTime');
+                if (el) el.textContent = ts;
+                window.print();
+            }
+            function returnToBedDashboard() {
+                if (window.opener && !window.opener.closed && !RETURN_TO_DASHBOARD) {
+                    try { window.opener.location.href = 'ipd_admission.php#nav-dashboard'; } catch (e) {}
+                    window.close();
+                } else {
+                    window.location.href = 'ipd_admission.php#nav-dashboard';
+                }
+            }
+            window.addEventListener('afterprint', function() {
+                setTimeout(returnToBedDashboard, 250);
+            });
+        </script>
     </body>
     </html>
     <?php
@@ -404,8 +480,86 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['admit_patient'])) {
             
             $newIpdId = (int)$tenant_pdo->lastInsertId();
             audit_log_event($tenant_pdo, ['org_id'=>$org_id,'center_id'=>$center_id,'user_id'=>$created_by,'action_type'=>'INSERT','module_name'=>'IPD ADMISSION','table_name'=>'ipd_admissions','record_id'=>$newIpdId,'patient_id'=>$patient_id,'transaction_id'=>$ipd_no,'reason'=>'Patient admitted','changes'=>[['field_name'=>'ipd_no','old_value'=>null,'new_value'=>$ipd_no],['field_name'=>'admission_date','old_value'=>null,'new_value'=>$admission_date],['field_name'=>'bed_id','old_value'=>null,'new_value'=>$bed_id],['field_name'=>'advance_paid','old_value'=>null,'new_value'=>$advance_paid],['field_name'=>'status','old_value'=>null,'new_value'=>1]]]);
+
+            $admReceiptMsg = '';
+            $admReceiptNo  = '';
+            if ($advance_paid > 0) {
+                $payLines = [];
+                $bdDecoded = json_decode($pay_breakdown, true);
+                if (is_array($bdDecoded) && !empty($bdDecoded)) {
+                    foreach ($bdDecoded as $bdInfo) {
+                        if (!is_array($bdInfo)) continue;
+                        $amt = round((float)($bdInfo['amount'] ?? 0), 2);
+                        $mId = (int)($bdInfo['mode_id'] ?? 0);
+                        if ($amt > 0 && $mId > 0) {
+                            $payLines[] = [
+                                'payment_mode_id' => $mId,
+                                'amount' => $amt,
+                                'reference_no' => trim((string)($bdInfo['ref'] ?? '')),
+                            ];
+                        }
+                    }
+                }
+                if (empty($payLines)) {
+                    $fallbackModeId = $payment_mode_id ?: (int)($tenant_pdo->query("SELECT id FROM master_payment_modes WHERE status = 1 ORDER BY id ASC LIMIT 1")->fetchColumn() ?: 1);
+                    $payLines[] = [
+                        'payment_mode_id' => $fallbackModeId,
+                        'amount' => round($advance_paid, 2),
+                        'reference_no' => '',
+                    ];
+                }
+                $payRes = his_record_ipd_payment($tenant_pdo, [
+                    'org_id' => $org_id,
+                    'center_id' => $center_id,
+                    'ipd_id' => $newIpdId,
+                    'user_id' => $created_by,
+                    'transaction_type' => 'ADVANCE',
+                    'payment_date' => $admission_date,
+                    'remarks' => 'Admission Advance Deposit',
+                    'lines' => $payLines,
+                ]);
+                $admReceiptNo  = (string)$payRes['receipt_no'];
+                $admReceiptMsg = ' | Receipt: ' . $admReceiptNo;
+            }
+
+            // Optional Admission / Bill Discount from Payment Modal
+            $admDiscType   = (($_POST['adm_discount_type'] ?? 'fixed') === 'percent') ? 'percent' : 'fixed';
+            $admDiscValue  = max(0.0, round((float)($_POST['adm_discount_value'] ?? 0), 2));
+            if ($admDiscType === 'percent' && $admDiscValue > 100.0) {
+                $admDiscValue = 100.0;
+            }
+            $admDiscReason = trim((string)($_POST['adm_discount_reason'] ?? ''));
+            $admDiscText   = '';
+            if ($admDiscValue > 0) {
+                $tenant_pdo->prepare("
+                    INSERT INTO ipd_billing_discounts (org_id, center_id, ipd_id, discount_type, discount_value, discount_amount, reason, created_by)
+                    VALUES (?, ?, ?, ?, ?, 0.00, ?, ?)
+                    ON DUPLICATE KEY UPDATE
+                        discount_type = VALUES(discount_type),
+                        discount_value = VALUES(discount_value),
+                        reason = VALUES(reason),
+                        created_by = VALUES(created_by),
+                        updated_at = CURRENT_TIMESTAMP
+                ")->execute([
+                    $org_id, $center_id, $newIpdId, $admDiscType, $admDiscValue,
+                    $admDiscReason !== '' ? $admDiscReason : 'Admission discount',
+                    $created_by
+                ]);
+                his_recalc_ipd_discount($tenant_pdo, $org_id, $center_id, $newIpdId);
+                $admDiscText = $admDiscType === 'percent'
+                    ? ($admDiscValue . '%')
+                    : ('₹' . number_format($admDiscValue, 2));
+            }
+
             $tenant_pdo->commit();
-            if(function_exists('set_flash_msg')) set_flash_msg("Patient Admitted Successfully! IPD No: " . $ipd_no);
+            $_SESSION['admit_receipt_popup'] = [
+                'ipd_id' => $newIpdId,
+                'ipd_no' => $ipd_no,
+                'patient_name' => $fullname,
+                'receipt_no' => $admReceiptNo,
+                'advance_paid' => round($advance_paid, 2),
+                'discount_text' => $admDiscText,
+            ];
             header("Location: ipd_admission.php#nav-dashboard"); exit;
         } catch (Exception $e) { if ($tenant_pdo->inTransaction()) $tenant_pdo->rollBack(); $err = "Admission Error: " . $e->getMessage(); }
     }
@@ -478,7 +632,10 @@ if ($edit_id > 0) {
     ");
     $stmt->execute([$edit_id, $org_id, $center_id]);
     $edit_adm = $stmt->fetch(PDO::FETCH_ASSOC);
-    if ($edit_adm) { $is_edit = true; }
+    if ($edit_adm) {
+        $is_edit = true;
+        $edit_fin_summary = his_get_ipd_financial_summary($tenant_pdo, $org_id, $center_id, $edit_id);
+    }
 }
 
 // ============================================================
@@ -522,7 +679,9 @@ $beds = $available_beds->fetchAll(PDO::FETCH_GROUP|PDO::FETCH_ASSOC);
 
 $today_admissions = $tenant_pdo->query("
     SELECT a.*, p.uhid, p.fullname, p.mobile, bd.bed_no, r.room_no,
-           ins.insurance_name, cat.category_name
+           ins.insurance_name, cat.category_name,
+           COALESCE((SELECT COUNT(*) FROM ipd_payments ip WHERE ip.ipd_id = a.ipd_id AND ip.org_id = a.org_id AND ip.center_id = a.center_id AND ip.status = 'ACTIVE'), 0) AS payment_count,
+           COALESCE((SELECT SUM(CASE WHEN ip.transaction_type = 'REFUND' THEN -ip.total_amount ELSE ip.total_amount END) FROM ipd_payments ip WHERE ip.ipd_id = a.ipd_id AND ip.org_id = a.org_id AND ip.center_id = a.center_id AND ip.status = 'ACTIVE'), a.advance_paid) AS net_paid
     FROM ipd_admissions a
     JOIN patient_master p ON a.patient_id = p.patient_id
     JOIN master_beds bd ON a.bed_id = bd.id
@@ -731,6 +890,7 @@ input[type="number"], input[type="date"], input[type="datetime-local"], input[in
                                                 </button>
                                                 <ul class="dropdown-menu dropdown-menu-end shadow-sm border-0 mt-1" style="font-size: 11px;">
                                                     <li><a class="dropdown-item fw-bold py-2 text-dark" href="ipd_nurse_station.php?ipd_id=<?= $room['ipd_id'] ?>"><i class="bi bi-heart-pulse text-danger me-2"></i>Nurse Station</a></li>
+                                                    <li><a class="dropdown-item fw-bold py-2 text-success" href="ipd_billing.php?ipd_id=<?= $room['ipd_id'] ?>&focus=advance#paymentsLedgerCard"><i class="bi bi-wallet2 text-success me-2"></i>Add Advance</a></li>
                                                     <li><button type="button" class="dropdown-item fw-bold py-2 text-dark" onclick="openBedTransfer(<?= (int)$room['ipd_id'] ?>, <?= (int)$room['bed_id'] ?>, <?= htmlspecialchars(json_encode($room['patient_name']), ENT_QUOTES, 'UTF-8') ?>)"><i class="bi bi-arrow-left-right text-warning me-2"></i>Transfer Bed</button></li>
                                                     <li><a class="dropdown-item fw-bold py-2 text-dark" href="ipd_billing.php?ipd_id=<?= $room['ipd_id'] ?>"><i class="bi bi-receipt text-primary me-2"></i>Billing & Discharge</a></li>
                                                     <li><a class="dropdown-item fw-bold py-2 text-dark" href="ipd_discharge_summary.php?ipd_id=<?= $room['ipd_id'] ?>"><i class="bi bi-journal-text text-success me-2"></i>Discharge Summary</a></li>
@@ -776,8 +936,11 @@ input[type="number"], input[type="date"], input[type="datetime-local"], input[in
                                 <input type="hidden" name="existing_patient_id" id="existing_patient_id" value="0">
                                 <input type="hidden" name="modal_total_paid" id="modal_total_paid" value="0">
                                 <input type="hidden" name="payment_breakdown_json" id="payment_breakdown_json" value="">
-                                <input type="hidden" name="summary_payment_mode" id="summary_payment_mode" value="<?= htmlspecialchars($default_mode_name) ?>: ₹0">
+                                <input type="hidden" name="summary_payment_mode" id="summary_payment_mode" value="Unpaid (₹0)">
                                 <input type="hidden" name="primary_payment_mode_id" id="primary_payment_mode_id" value="<?= $default_mode_id ?>">
+                                <input type="hidden" name="adm_discount_type" id="adm_discount_type" value="fixed">
+                                <input type="hidden" name="adm_discount_value" id="adm_discount_value" value="0">
+                                <input type="hidden" name="adm_discount_reason" id="adm_discount_reason" value="">
                             <?php endif; ?>
 
                             <!-- Patient Info Row -->
@@ -941,10 +1104,14 @@ input[type="number"], input[type="date"], input[type="datetime-local"], input[in
 
                                 <div class="col-md-4">
                                     <?php if($is_edit): ?>
+                                        <?php $editNetPaid = isset($edit_fin_summary) ? (float)$edit_fin_summary['net_paid'] : (float)$edit_adm['advance_paid']; ?>
                                         <div class="tariff-box tariff-box-ipd h-100 d-flex flex-column align-items-center justify-content-center bg-light border-warning border p-2">
-                                            <span class="d-block text-secondary small fw-bold mb-1">Advance Deposit Paid</span>
-                                            <h3 class="text-success fw-bold m-0">₹<?= number_format($edit_adm['advance_paid'], 2) ?></h3>
-                                            <span class="badge bg-white text-dark border mt-1 mb-auto"><?= htmlspecialchars($edit_adm['payment_mode']) ?></span>
+                                            <span class="d-block text-secondary small fw-bold mb-1">Total Net Paid (Advance / Deposits)</span>
+                                            <h3 class="text-success fw-bold m-0">₹<?= number_format($editNetPaid, 2) ?></h3>
+                                            <span class="badge bg-white text-dark border mt-1"><?= htmlspecialchars($edit_adm['payment_mode']) ?></span>
+                                            <a href="ipd_billing.php?ipd_id=<?= (int)$edit_id ?>#paymentsLedgerCard" class="btn btn-outline-primary btn-sm w-100 fw-semibold mt-2 mb-auto" style="font-size: 11px;">
+                                                <i class="bi bi-receipt me-1"></i> Manage Payments / Receipts
+                                            </a>
                                             <button type="submit" class="btn btn-warning btn-sm w-100 fw-bold shadow-sm py-2 mt-2">
                                                 <i class="bi bi-save me-1"></i> UPDATE ADMISSION
                                             </button>
@@ -954,10 +1121,10 @@ input[type="number"], input[type="date"], input[type="datetime-local"], input[in
                                             <span class="d-block text-secondary small fw-bold mb-1">Initial Advance Deposit</span>
                                             <div class="input-group mb-2 px-3">
                                                 <span class="input-group-text fw-bold">₹</span>
-                                                <input type="number" id="input_advance" class="form-control text-center fw-bold fs-5" placeholder="0.00" value="0.00" onkeyup="updateSummaryMode()">
+                                                <input type="number" id="input_advance" class="form-control text-center fw-bold fs-5" placeholder="0.00" value="0.00" min="0" step="0.01" oninput="updateSummaryMode()" onkeyup="updateSummaryMode()">
                                             </div>
-                                            <button type="button" class="btn btn-outline-success btn-sm w-100 fw-semibold mb-2" data-bs-toggle="modal" data-bs-target="#paymentModal" style="font-size: 11px;">
-                                                <i class="bi bi-wallet2 me-1"></i> <span id="paymentSummaryText"><?= htmlspecialchars($default_mode_name) ?>: ₹0.00</span>
+                                            <button type="button" class="btn btn-outline-success btn-sm w-100 fw-semibold mb-2" data-bs-toggle="modal" data-bs-target="#paymentModal" onclick="syncModalFromAdvance()" style="font-size: 11px;">
+                                                <i class="bi bi-wallet2 me-1"></i> <span id="paymentSummaryText">MAKE PAYMENT</span>
                                             </button>
                                             <button type="submit" class="btn btn-success btn-sm w-100 fw-bold shadow-sm py-2">
                                                 <i class="bi bi-check-circle-fill me-1"></i> Admit Patient
@@ -1010,8 +1177,11 @@ input[type="number"], input[type="date"], input[type="datetime-local"], input[in
                                         </td>
                                         <td><span class="badge bg-primary-subtle text-primary border border-primary px-2"><?= htmlspecialchars($adm['room_no'] . ' - ' . $adm['bed_no']) ?></span></td>
                                         <td>
-                                            <div class="fw-bold text-success">₹<?= number_format($adm['advance_paid'], 2) ?></div>
-                                            <small class="text-secondary"><?= htmlspecialchars($adm['payment_mode']) ?></small>
+                                            <div class="fw-bold text-success">₹<?= number_format((float)$adm['net_paid'], 2) ?></div>
+                                            <small class="text-secondary d-block"><?= htmlspecialchars($adm['payment_mode']) ?></small>
+                                            <?php if ((int)$adm['payment_count'] > 0): ?>
+                                                <span class="badge bg-success-subtle text-success border border-success" style="font-size:9px;"><?= (int)$adm['payment_count'] ?> Receipt<?= (int)$adm['payment_count'] > 1 ? 's' : '' ?></span>
+                                            <?php endif; ?>
                                         </td>
                                         <td>
                                             <?php if((int)$adm['status'] === 1): ?>
@@ -1027,6 +1197,7 @@ input[type="number"], input[type="date"], input[type="datetime-local"], input[in
                                                 </button>
                                                 <ul class="dropdown-menu dropdown-menu-end shadow-sm border-0 mt-1" style="font-size: 11px;">
                                                     <li><a class="dropdown-item fw-bold py-2 text-dark" href="ipd_nurse_station.php?ipd_id=<?= $adm['ipd_id'] ?>"><i class="bi bi-heart-pulse text-danger me-2"></i>Nurse Station</a></li>
+                                                    <li><a class="dropdown-item fw-bold py-2 text-success" href="ipd_billing.php?ipd_id=<?= $adm['ipd_id'] ?>&focus=advance#paymentsLedgerCard"><i class="bi bi-wallet2 text-success me-2"></i>Add Advance</a></li>
                                                     <li><a class="dropdown-item fw-bold py-2 text-dark" href="ipd_billing.php?ipd_id=<?= $adm['ipd_id'] ?>"><i class="bi bi-receipt text-primary me-2"></i>Billing & Discharge</a></li>
                                                     <li><a class="dropdown-item fw-bold py-2 text-dark" href="ipd_discharge_summary.php?ipd_id=<?= $adm['ipd_id'] ?>"><i class="bi bi-journal-text text-success me-2"></i>Discharge Summary</a></li>
                                                     <li><hr class="dropdown-divider"></li>
@@ -1053,13 +1224,14 @@ input[type="number"], input[type="date"], input[type="datetime-local"], input[in
 
 <!-- Payment Modal -->
 <div class="modal fade" id="paymentModal" tabindex="-1" aria-hidden="true">
-    <div class="modal-dialog modal-dialog-centered modal-sm">
+    <div class="modal-dialog modal-dialog-centered">
         <div class="modal-content border-0 shadow rounded-3">
             <div class="modal-header bg-light py-2 px-3 border-bottom">
-                <h6 class="modal-title fw-bold m-0"><i class="bi bi-wallet2 text-primary me-2"></i>Advance Payment</h6>
+                <h6 class="modal-title fw-bold m-0"><i class="bi bi-wallet2 text-primary me-2"></i>Make Payment &amp; Discount</h6>
                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
             </div>
             <div class="modal-body p-3">
+                <div class="small fw-bold text-secondary mb-2">SELECT PAYMENT MODE(S)</div>
                 <?php foreach($payment_modes as $pm): ?>
                     <?php 
                         $pm_id = $pm['id'];
@@ -1068,13 +1240,13 @@ input[type="number"], input[type="date"], input[type="datetime-local"], input[in
                     ?>
                     <div class="mb-2 pb-2 border-bottom">
                         <div class="form-check mb-1">
-                            <input class="form-check-input pay-check" type="checkbox" id="check_mode_<?= $pm_id ?>" value="<?= $pm_id ?>" data-name="<?= $pm_name ?>" <?= $pm_id == $default_mode_id ? 'checked' : '' ?> onchange="togglePaymentInputs(<?= $pm_id ?>)">
+                            <input class="form-check-input pay-check" type="checkbox" id="check_mode_<?= $pm_id ?>" value="<?= $pm_id ?>" data-name="<?= $pm_name ?>" onchange="togglePaymentInputs(<?= $pm_id ?>)">
                             <label class="form-check-label fw-bold small" for="check_mode_<?= $pm_id ?>"><?= $pm_name ?></label>
                         </div>
-                        <div id="div_input_mode_<?= $pm_id ?>" class="ps-4" style="display: <?= $pm_id == $default_mode_id ? 'block' : 'none' ?>;">
+                        <div id="div_input_mode_<?= $pm_id ?>" class="ps-4" style="display: none;">
                             <div class="input-group input-group-sm mb-1">
                                 <span class="input-group-text bg-white fw-bold">₹</span>
-                                <input type="number" id="amt_mode_<?= $pm_id ?>" class="form-control pay-amt fw-bold text-dark" placeholder="0" onkeyup="calculateModalTotals()">
+                                <input type="number" id="amt_mode_<?= $pm_id ?>" class="form-control pay-amt fw-bold text-dark" placeholder="0.00" min="0" step="0.01" oninput="calculateModalTotals()" onkeyup="calculateModalTotals()">
                             </div>
                             <?php if(!$is_cash): ?>
                                 <input type="text" id="ref_mode_<?= $pm_id ?>" class="form-control form-control-sm font-monospace mt-1" style="font-size: 0.75rem;" placeholder="Ref / UTR No.">
@@ -1082,10 +1254,36 @@ input[type="number"], input[type="date"], input[type="datetime-local"], input[in
                         </div>
                     </div>
                 <?php endforeach; ?>
-                <div class="bg-light p-2 rounded-2 small border mb-3 mt-2 d-flex justify-content-between">
-                    <span class="text-secondary fw-semibold">Total:</span><strong class="text-success" id="modalTotalPaid">₹0.00</strong>
+
+                <div class="border rounded-2 p-2 bg-warning-subtle mb-3 mt-2">
+                    <div class="small fw-bold text-dark mb-1"><i class="bi bi-percent text-warning me-1"></i>DISCOUNT (OPTIONAL)</div>
+                    <div class="row g-2">
+                        <div class="col-4">
+                            <select id="modal_disc_type" class="form-select form-select-sm fw-semibold" onchange="calculateModalTotals()">
+                                <option value="fixed">₹ Fixed</option>
+                                <option value="percent">% Percent</option>
+                            </select>
+                        </div>
+                        <div class="col-4">
+                            <input type="number" id="modal_disc_value" class="form-control form-control-sm fw-bold" min="0" step="0.01" placeholder="0.00" oninput="calculateModalTotals()">
+                        </div>
+                        <div class="col-4">
+                            <input type="text" id="modal_disc_reason" class="form-control form-control-sm" maxlength="255" placeholder="Reason">
+                        </div>
+                    </div>
                 </div>
-                <button type="button" class="btn btn-primary btn-sm w-100 fw-semibold" data-bs-dismiss="modal" onclick="applyModalPayment()">Confirm Deposit</button>
+
+                <div class="bg-light p-2 rounded-2 small border mb-3">
+                    <div class="d-flex justify-content-between">
+                        <span class="text-secondary fw-semibold">Total Payment Received:</span>
+                        <strong class="text-success" id="modalTotalPaid">₹0.00</strong>
+                    </div>
+                    <div class="d-flex justify-content-between mt-1">
+                        <span class="text-secondary fw-semibold">Discount Applied:</span>
+                        <strong class="text-warning" id="modalDiscountPreview">₹0.00</strong>
+                    </div>
+                </div>
+                <button type="button" class="btn btn-primary btn-sm w-100 fw-semibold" data-bs-dismiss="modal" onclick="applyModalPayment()">Confirm Payment</button>
             </div>
         </div>
     </div>
@@ -1362,13 +1560,59 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 });
 
-<?php if (isset($_SESSION['swal_success'])): ?>
+<?php if (isset($_SESSION['admit_receipt_popup'])): $adPop = $_SESSION['admit_receipt_popup']; unset($_SESSION['admit_receipt_popup']); ?>
+    document.addEventListener('DOMContentLoaded', function() {
+        const popData = <?= json_encode($adPop) ?>;
+        const lines = [
+            `<div class="text-start small border rounded p-2 bg-light">`,
+            `<div><strong>Patient:</strong> ${escapePatientHtml(popData.patient_name || '')}</div>`,
+            `<div><strong>IPD No.:</strong> ${escapePatientHtml(popData.ipd_no || '')}</div>`,
+            popData.receipt_no ? `<div><strong>Receipt No.:</strong> ${escapePatientHtml(popData.receipt_no)}</div>` : '',
+            `<div><strong>Advance Paid:</strong> ₹${Number(popData.advance_paid || 0).toFixed(2)}</div>`,
+            popData.discount_text ? `<div><strong>Discount:</strong> ${escapePatientHtml(popData.discount_text)}</div>` : '',
+            `</div>`
+        ].join('');
+
+        Swal.fire({
+            icon: 'success',
+            title: 'Patient Admitted Successfully!',
+            html: lines,
+            showCancelButton: true,
+            confirmButtonColor: '#0d6efd',
+            cancelButtonColor: '#198754',
+            confirmButtonText: '<i class="bi bi-printer me-1"></i> Print Receipt',
+            cancelButtonText: 'Back to Bed Dashboard',
+            allowOutsideClick: false
+        }).then((result) => {
+            if (result.isConfirmed) {
+                const url = 'ipd_admission.php?action=print&ipd_id=' + encodeURIComponent(popData.ipd_id) + '&back=dashboard';
+                window.location.href = url;
+            }
+        });
+    });
+<?php elseif (isset($_SESSION['swal_success'])): ?>
     Swal.fire({icon: 'success', title: 'Success!', text: '<?= $_SESSION['swal_success'] ?>', timer:2000, showConfirmButton:false});
     <?php unset($_SESSION['swal_success']); ?>
 <?php endif; ?>
 
 const defaultModeId = <?= json_encode($default_mode_id) ?>;
 const defaultModeName = <?= json_encode($default_mode_name) ?>;
+
+function syncModalFromAdvance() {
+    const advanceVal = parseFloat(document.getElementById('input_advance')?.value || '0') || 0;
+    const anyChecked = document.querySelectorAll('.pay-check:checked').length > 0;
+    if (advanceVal > 0 && !anyChecked) {
+        const defChk = document.getElementById('check_mode_' + defaultModeId);
+        const defInp = document.getElementById('amt_mode_' + defaultModeId);
+        const defDiv = document.getElementById('div_input_mode_' + defaultModeId);
+        if (defChk && defInp && defDiv) {
+            defChk.checked = true;
+            defDiv.style.display = 'block';
+            defInp.value = advanceVal.toFixed(2);
+        }
+    }
+    calculateModalTotals();
+}
 
 function togglePaymentInputs(modeId) {
     let isChecked = document.getElementById('check_mode_' + modeId).checked;
@@ -1379,7 +1623,9 @@ function togglePaymentInputs(modeId) {
         let currentTotal = 0;
         document.querySelectorAll('.pay-check:checked').forEach(chk => { if(chk.value != modeId) currentTotal += parseFloat(document.getElementById('amt_mode_' + chk.value).value) || 0; });
         let remaining = advance - currentTotal;
-        document.getElementById('amt_mode_' + modeId).value = remaining > 0 ? remaining : 0;
+        if (remaining > 0) {
+            document.getElementById('amt_mode_' + modeId).value = remaining.toFixed(2);
+        }
     }
     calculateModalTotals();
 }
@@ -1388,27 +1634,50 @@ function calculateModalTotals() {
     let totalPaid = 0;
     document.querySelectorAll('.pay-check:checked').forEach(chk => { totalPaid += parseFloat(document.getElementById('amt_mode_' + chk.value).value) || 0; });
     document.getElementById('modalTotalPaid').innerText = '₹' + totalPaid.toFixed(2);
+
+    const discType = document.getElementById('modal_disc_type')?.value || 'fixed';
+    let discVal = parseFloat(document.getElementById('modal_disc_value')?.value || '0') || 0;
+    if (discType === 'percent' && discVal > 100) discVal = 100;
+    if (discVal < 0) discVal = 0;
+    const discOut = document.getElementById('modalDiscountPreview');
+    if (discOut) {
+        discOut.innerText = discType === 'percent' ? (discVal + '%') : ('₹' + discVal.toFixed(2));
+    }
 }
 
 function updateSummaryMode() {
-    let advance = document.getElementById('input_advance').value || '0';
+    let advanceNum = parseFloat(document.getElementById('input_advance').value || '0') || 0;
+    if (advanceNum < 0) advanceNum = 0;
     let defaultCheck = document.getElementById('check_mode_' + defaultModeId);
     let defaultAmtInput = document.getElementById('amt_mode_' + defaultModeId);
     
-    if(defaultCheck && defaultAmtInput) {
-        defaultCheck.checked = true;
-        document.getElementById('div_input_mode_' + defaultModeId).style.display = 'block';
-        defaultAmtInput.value = advance;
+    if (advanceNum > 0) {
+        if (defaultCheck && defaultAmtInput) {
+            defaultCheck.checked = true;
+            document.getElementById('div_input_mode_' + defaultModeId).style.display = 'block';
+            defaultAmtInput.value = advanceNum;
+        }
+        const txt = defaultModeName + ': ₹' + advanceNum.toFixed(2);
+        document.getElementById('paymentSummaryText').innerText = txt;
+        document.getElementById('summary_payment_mode').value = txt;
+        document.getElementById('modal_total_paid').value = advanceNum;
+        document.getElementById('primary_payment_mode_id').value = defaultModeId;
+        let directBreakdown = {};
+        directBreakdown[defaultModeName] = { amount: advanceNum, ref: '', mode_id: defaultModeId };
+        document.getElementById('payment_breakdown_json').value = JSON.stringify(directBreakdown);
+    } else {
+        document.querySelectorAll('.pay-check').forEach(chk => {
+            chk.checked = false;
+            const d = document.getElementById('div_input_mode_' + chk.value);
+            const a = document.getElementById('amt_mode_' + chk.value);
+            if (d) d.style.display = 'none';
+            if (a) a.value = '';
+        });
+        document.getElementById('paymentSummaryText').innerText = 'MAKE PAYMENT';
+        document.getElementById('summary_payment_mode').value = 'Unpaid (₹0)';
+        document.getElementById('modal_total_paid').value = '0';
+        document.getElementById('payment_breakdown_json').value = '';
     }
-    
-    document.getElementById('paymentSummaryText').innerText = defaultModeName + ': ₹' + parseFloat(advance).toFixed(2);
-    document.getElementById('summary_payment_mode').value = defaultModeName + ': ₹' + parseFloat(advance).toFixed(2);
-    document.getElementById('modal_total_paid').value = advance;
-    document.getElementById('primary_payment_mode_id').value = defaultModeId;
-    
-    let directBreakdown = {};
-    directBreakdown[defaultModeName] = { amount: parseFloat(advance), ref: '', mode_id: defaultModeId };
-    document.getElementById('payment_breakdown_json').value = JSON.stringify(directBreakdown);
     calculateModalTotals();
 }
 
@@ -1422,18 +1691,28 @@ function applyModalPayment() {
 
         if (amt > 0) {
             totalPaid += amt;
-            let summTxt = name + ': ₹' + amt; if(ref) summTxt += ' (Ref: '+ref+')';
+            let summTxt = name + ': ₹' + amt.toFixed(2); if(ref) summTxt += ' (Ref: '+ref+')';
             modesSummary.push(summTxt); breakdown[name] = { amount: amt, ref: ref, mode_id: id };
             if(amt > maxAmt) { maxAmt = amt; primaryModeId = id; }
         }
     });
 
-    let advanceStr = document.getElementById('input_advance').value;
-    if (modesSummary.length === 0 && parseFloat(advanceStr) > 0) { updateSummaryMode(); return; }
+    const discType = document.getElementById('modal_disc_type')?.value || 'fixed';
+    let discVal = parseFloat(document.getElementById('modal_disc_value')?.value || '0') || 0;
+    if (discType === 'percent' && discVal > 100) discVal = 100;
+    if (discVal < 0) discVal = 0;
+    const discReason = document.getElementById('modal_disc_reason')?.value.trim() || '';
 
+    document.getElementById('adm_discount_type').value = discType;
+    document.getElementById('adm_discount_value').value = discVal.toFixed(2);
+    document.getElementById('adm_discount_reason').value = discReason;
+
+    let discBadge = discVal > 0 ? (' | Disc: ' + (discType === 'percent' ? discVal + '%' : '₹' + discVal.toFixed(2))) : '';
     let summaryStr = modesSummary.length > 0 ? modesSummary.join(' | ') : 'Unpaid (₹0)';
+    let btnLabel = modesSummary.length > 0 ? (modesSummary.join(' | ') + discBadge) : ('MAKE PAYMENT' + discBadge);
+
     document.getElementById('input_advance').value = totalPaid.toFixed(2);
-    document.getElementById('paymentSummaryText').innerText = summaryStr;
+    document.getElementById('paymentSummaryText').innerText = btnLabel;
     document.getElementById('summary_payment_mode').value = summaryStr;
     document.getElementById('modal_total_paid').value = totalPaid;
     document.getElementById('primary_payment_mode_id').value = primaryModeId;
