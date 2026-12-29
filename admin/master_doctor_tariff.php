@@ -1,7 +1,7 @@
 <?php
 // admin/master_doctor_tariff.php
 
-// Session start karein agar nahi hai
+// Start session if not already started
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
@@ -816,6 +816,13 @@ function refreshDropdownMasters() {
 
 window.addEventListener('focus', refreshDropdownMasters);
 
+function isAutoCheckInsuranceCategory() {
+    const catSel = document.getElementById('category_id');
+    if (!catSel || catSel.selectedIndex < 0) return false;
+    const catText = String(catSel.options[catSel.selectedIndex].text || '').trim().toUpperCase();
+    return /\b(GENERAL|GEN)\b/.test(catText);
+}
+
 function onCategoryChange(selectedInsId = null) {
     const catId = document.getElementById('category_id').value;
     const doctorId = document.getElementById('doctor_id').value;
@@ -869,13 +876,18 @@ function onCategoryChange(selectedInsId = null) {
 
 function renderInsuranceList(filtered, selectedInsId, usedInsuranceIds, baseExists) {
     const listDiv = document.getElementById('insurance_list');
+    const isEdit = Number(document.getElementById('edit_id')?.value || 0) > 0;
     const usedSet = new Set((usedInsuranceIds || []).map(String));
+    const explicitSet = Array.isArray(selectedInsId)
+        ? new Set(selectedInsId.map(String))
+        : (selectedInsId ? new Set([String(selectedInsId)]) : null);
+    const autoCheckAll = !isEdit && isAutoCheckInsuranceCategory() && (!explicitSet || explicitSet.size === 0);
 
     let html = `
         <div class="col-12 mb-1">
             <div class="form-check border-bottom pb-2">
                 <input class="form-check-input" type="checkbox" id="selectAllIns"
-                       onchange="toggleAllIns(this)" ${baseExists ? 'disabled' : ''}>
+                       onchange="toggleAllIns(this)" ${baseExists && !isEdit ? 'disabled' : ''}>
                 <label class="form-check-label fw-bold text-dark small" for="selectAllIns">
                     Select All Available Insurances
                 </label>
@@ -885,9 +897,9 @@ function renderInsuranceList(filtered, selectedInsId, usedInsuranceIds, baseExis
 
     filtered.forEach(function (ins) {
         const alreadyUsed = usedSet.has(String(ins.id));
-        const isEditingThis = selectedInsId && String(selectedInsId) === String(ins.id);
-        const disabled = alreadyUsed && !isEditingThis;
-        const checked = isEditingThis ? 'checked' : '';
+        const isSelectedExplicit = explicitSet ? explicitSet.has(String(ins.id)) : false;
+        const disabled = !isEdit && alreadyUsed && !isSelectedExplicit;
+        const checked = (!disabled && (isSelectedExplicit || autoCheckAll)) ? 'checked' : '';
 
         html += `
             <div class="col-lg-3 col-md-4 col-sm-6">
@@ -910,7 +922,7 @@ function renderInsuranceList(filtered, selectedInsId, usedInsuranceIds, baseExis
         `;
     });
 
-    if (baseExists) {
+    if (baseExists && !isEdit) {
         html += `
             <div class="col-12 mt-2">
                 <div class="alert alert-warning py-2 mb-0 small">
@@ -1047,7 +1059,7 @@ function escapeHtml(value) {
 }
 
 function toggleAllIns(source) {
-    const checkboxes = document.querySelectorAll('.ins-chk');
+    const checkboxes = document.querySelectorAll('.ins-chk:not(:disabled)');
     checkboxes.forEach(function (cb) {
         cb.checked = source.checked;
     });
@@ -1055,9 +1067,14 @@ function toggleAllIns(source) {
 
 function updateSelectAll() {
     const selectAll = document.getElementById('selectAllIns');
-    const checkboxes = document.querySelectorAll('.ins-chk');
-    if (!selectAll || checkboxes.length === 0) return;
-    const checked = document.querySelectorAll('.ins-chk:checked');
+    if (!selectAll) return;
+    const checkboxes = document.querySelectorAll('.ins-chk:not(:disabled)');
+    if (checkboxes.length === 0) {
+        selectAll.checked = false;
+        selectAll.disabled = true;
+        return;
+    }
+    const checked = document.querySelectorAll('.ins-chk:not(:disabled):checked');
     selectAll.checked = checked.length === checkboxes.length;
 }
 
