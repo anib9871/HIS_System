@@ -628,7 +628,14 @@ function submitAjaxForm(e, action) {
                 if (modal) modal.hide();
                 form.reset();
                 refreshDropdownMasters();
-                Swal.fire({ icon: 'success', title: 'Added!', timer: 1200, showConfirmButton: false });
+                Swal.fire({
+                    icon: 'success',
+                    title: 'Added Successfully',
+                    toast: true,
+                    position: 'top-end',
+                    showConfirmButton: false,
+                    timer: 2000
+                });
             } else {
                 Swal.fire('Error', res.error || 'Could not save', 'error');
             }
@@ -745,7 +752,14 @@ function onRoomCategoryChange() {
     onCategoryChange();
 }
 
-function onCategoryChange(selectedInsId = null) {
+function isAutoCheckInsuranceCategory() {
+    const catSel = document.getElementById('category_id');
+    if (!catSel || catSel.selectedIndex < 0) return false;
+    const catText = String(catSel.options[catSel.selectedIndex].text || '').trim().toUpperCase();
+    return /\b(GENERAL|GEN)\b/.test(catText);
+}
+
+function onCategoryChange(selectedInsIds = null) {
     const catId     = document.getElementById('category_id').value;
     const serviceId = document.getElementById('service_id').value;
     const roomCatId = document.getElementById('room_category_id').value || 0;
@@ -766,7 +780,7 @@ function onCategoryChange(selectedInsId = null) {
         return;
     }
 
-    renderInsuranceList(filtered, selectedInsId, [], false);
+    renderInsuranceList(filtered, selectedInsIds, [], false);
     container.style.display = 'block';
 
     if (serviceId && catId) {
@@ -778,16 +792,20 @@ function onCategoryChange(selectedInsId = null) {
             .then(r => r.json())
             .then(data => {
                 if (!data.success) return;
-                renderInsuranceList(filtered, selectedInsId, data.used_insurance_ids || [], !!data.base_exists);
+                renderInsuranceList(filtered, selectedInsIds, data.used_insurance_ids || [], !!data.base_exists);
             })
             .catch(() => {});
     }
 }
 
-function renderInsuranceList(filtered, selectedInsId, usedInsuranceIds, baseExists) {
+function renderInsuranceList(filtered, selectedInsIds, usedInsuranceIds, baseExists) {
     const listDiv = document.getElementById('insurance_list');
     const isEdit = Number(document.getElementById('edit_id').value || 0) > 0;
     const usedSet = new Set((usedInsuranceIds || []).map(String));
+    const autoCheckAll = !isEdit && selectedInsIds === null && isAutoCheckInsuranceCategory();
+    const explicitSet = Array.isArray(selectedInsIds)
+        ? new Set(selectedInsIds.map(String))
+        : (selectedInsIds ? new Set([String(selectedInsIds)]) : null);
 
     let html = `
         <div class="col-12 mb-1">
@@ -802,9 +820,9 @@ function renderInsuranceList(filtered, selectedInsId, usedInsuranceIds, baseExis
 
     filtered.forEach(ins => {
         const alreadyUsed = usedSet.has(String(ins.id));
-        const isEditingThis = selectedInsId && String(selectedInsId) === String(ins.id);
-        const disabled = !isEdit && alreadyUsed && !isEditingThis;
-        const checked = isEditingThis ? 'checked' : '';
+        const isSelectedExplicit = explicitSet ? explicitSet.has(String(ins.id)) : false;
+        const disabled = !isEdit && alreadyUsed && !isSelectedExplicit;
+        const checked = (!disabled && (isSelectedExplicit || autoCheckAll)) ? 'checked' : '';
 
         html += `
             <div class="col-lg-3 col-md-4 col-sm-6">
@@ -835,18 +853,27 @@ function renderInsuranceList(filtered, selectedInsId, usedInsuranceIds, baseExis
 
 function toggleAllIns(source) {
     document.querySelectorAll('.ins-chk:not(:disabled)').forEach(cb => { cb.checked = source.checked; });
+    saveIpdFormInsuranceState();
 }
 
 function updateSelectAll() {
     const selectAll = document.getElementById('selectAllIns');
+    if (!selectAll) return;
     const enabled = document.querySelectorAll('.ins-chk:not(:disabled)');
-    if (!selectAll || enabled.length === 0) return;
+    if (enabled.length === 0) {
+        selectAll.checked = false;
+        selectAll.disabled = true;
+        return;
+    }
     const checked = document.querySelectorAll('.ins-chk:not(:disabled):checked');
     selectAll.checked = (checked.length === enabled.length);
 }
 
 document.addEventListener('change', e => {
-    if (e.target.classList.contains('ins-chk')) updateSelectAll();
+    if (e.target.classList.contains('ins-chk')) {
+        updateSelectAll();
+        saveIpdFormInsuranceState();
+    }
 });
 
 document.getElementById('searchInput')?.addEventListener('keyup', function () {
@@ -878,21 +905,156 @@ function editRow(data) {
 
     document.getElementById('formTitle').innerHTML = '<i class="bi bi-pencil-square text-warning me-1"></i> Edit IPD Service Tariff';
     document.getElementById('btnSubmit').innerText = 'Update Tariff';
-    onCategoryChange(data.insurance_id ? parseInt(data.insurance_id, 10) : null);
+    onCategoryChange(data.insurance_id ? [parseInt(data.insurance_id, 10)] : []);
     window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
 function resetForm() {
+    const PREFIX = 'ipd_tariff_form_';
+    const clearStorage = () => {
+        ['service_id', 'charge_head', 'unit_label', 'room_wise_toggle', 'room_category_id', 'room_id', 'category_id', 'rate', 'status', 'edit_id', 'insurance_ids'].forEach(k => {
+            try { sessionStorage.removeItem(PREFIX + k); } catch (e) {}
+        });
+    };
+    clearStorage();
     document.getElementById('edit_id').value = '0';
     document.getElementById('formTitle').innerHTML = '<i class="bi bi-hospital text-primary me-1"></i> Add IPD Service Tariff (Bed, Nursing, Oxygen, Procedures)';
     document.getElementById('btnSubmit').innerText = 'Save Tariff';
     document.getElementById('insurance_container').style.display = 'none';
     document.getElementById('insurance_list').innerHTML = '';
     setTimeout(() => {
+        clearStorage();
         toggleRoomFields(false);
         filterRoomDropdown();
     }, 10);
 }
+
+function saveIpdFormInsuranceState() {
+    try {
+        const selected = [];
+        document.querySelectorAll('.ins-chk:checked').forEach(cb => selected.push(parseInt(cb.value, 10)));
+        sessionStorage.setItem('ipd_tariff_form_insurance_ids', JSON.stringify(selected));
+    } catch (e) {}
+}
+
+(function () {
+    const form = document.getElementById('ipdTariffForm');
+    if (!form) return;
+
+    const STORAGE_PREFIX = 'ipd_tariff_form_';
+    const fieldIds = ['service_id', 'charge_head', 'unit_label', 'room_wise_toggle', 'room_category_id', 'room_id', 'category_id', 'rate', 'status', 'edit_id'];
+    let restoring = true;
+
+    function saveFormState() {
+        if (restoring) return;
+        try {
+            fieldIds.forEach(id => {
+                const el = document.getElementById(id);
+                if (!el) return;
+                const value = el.type === 'checkbox' ? (el.checked ? '1' : '0') : el.value;
+                sessionStorage.setItem(STORAGE_PREFIX + id, value);
+            });
+        } catch (e) {}
+    }
+
+    function restoreFormState() {
+        try {
+            const editSaved = sessionStorage.getItem(STORAGE_PREFIX + 'edit_id');
+            const isEditRestored = editSaved && parseInt(editSaved, 10) > 0;
+
+            ['service_id', 'charge_head', 'unit_label', 'room_wise_toggle', 'room_category_id', 'category_id', 'rate', 'status'].forEach(id => {
+                const el = document.getElementById(id);
+                if (!el) return;
+                const saved = sessionStorage.getItem(STORAGE_PREFIX + id);
+                if (saved === null) return;
+                if (el.type === 'checkbox') {
+                    el.checked = (saved === '1');
+                } else {
+                    el.value = saved;
+                }
+            });
+
+            const roomToggle = document.getElementById('room_wise_toggle');
+            toggleRoomFields(!!(roomToggle && roomToggle.checked));
+
+            const savedRoomId = sessionStorage.getItem(STORAGE_PREFIX + 'room_id') || '';
+            filterRoomDropdown(savedRoomId);
+
+            if (isEditRestored) {
+                document.getElementById('edit_id').value = editSaved;
+                document.getElementById('formTitle').innerHTML = '<i class="bi bi-pencil-square text-warning me-1"></i> Edit IPD Service Tariff';
+                document.getElementById('btnSubmit').innerText = 'Update Tariff';
+            } else {
+                document.getElementById('edit_id').value = '0';
+            }
+
+            const catSel = document.getElementById('category_id');
+            if (catSel && catSel.value) {
+                let explicitIds = null;
+                if (isEditRestored) {
+                    const savedIns = sessionStorage.getItem(STORAGE_PREFIX + 'insurance_ids');
+                    try { explicitIds = savedIns ? JSON.parse(savedIns) : []; } catch (e) { explicitIds = []; }
+                }
+                onCategoryChange(explicitIds);
+            }
+        } catch (e) {}
+    }
+
+    fieldIds.forEach(id => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.addEventListener('change', saveFormState);
+        el.addEventListener('input', saveFormState);
+    });
+
+    const origRoomToggle = window.onRoomWiseToggle;
+    window.onRoomWiseToggle = function (checked) {
+        if (typeof origRoomToggle === 'function') origRoomToggle(checked);
+        saveFormState();
+    };
+
+    const origRoomCatChange = window.onRoomCategoryChange;
+    window.onRoomCategoryChange = function () {
+        if (typeof origRoomCatChange === 'function') origRoomCatChange();
+        saveFormState();
+    };
+
+    const origServiceScope = window.onServiceOrScopeChange;
+    window.onServiceOrScopeChange = function () {
+        if (typeof origServiceScope === 'function') origServiceScope();
+        saveFormState();
+    };
+
+    const origChargeHead = window.onChargeHeadChange;
+    window.onChargeHeadChange = function () {
+        if (typeof origChargeHead === 'function') origChargeHead();
+        saveFormState();
+    };
+
+    const origCatChange = window.onCategoryChange;
+    window.onCategoryChange = function (selectedInsIds = null) {
+        if (typeof origCatChange === 'function') origCatChange(selectedInsIds);
+        setTimeout(() => {
+            saveFormState();
+            saveIpdFormInsuranceState();
+            updateSelectAll();
+        }, 40);
+    };
+
+    form.addEventListener('submit', function () {
+        saveFormState();
+        try {
+            // After updating or saving, return cleanly to Add mode while preserving service/room/category/rate
+            sessionStorage.setItem(STORAGE_PREFIX + 'edit_id', '0');
+            sessionStorage.removeItem(STORAGE_PREFIX + 'insurance_ids');
+        } catch (e) {}
+    });
+
+    restoreFormState();
+    restoring = false;
+})();
+
+window.addEventListener('focus', refreshDropdownMasters);
 
 function confirmToggle(id, currentStatus) {
     const actionTxt = (currentStatus === 1) ? 'Deactivate' : 'Activate';
@@ -925,14 +1087,29 @@ function confirmDelete(id) {
     });
 }
 
-<?php if (isset($_SESSION['swal_success'])): ?>
-    Swal.fire({ icon: 'success', title: 'Success', text: <?= json_encode($_SESSION['swal_success']) ?>, timer: 1800, showConfirmButton: false });
-    <?php unset($_SESSION['swal_success']); ?>
-<?php endif; ?>
-<?php if (isset($_SESSION['swal_error'])): ?>
-    Swal.fire({ icon: 'error', title: 'Error', text: <?= json_encode($_SESSION['swal_error']) ?> });
-    <?php unset($_SESSION['swal_error']); ?>
-<?php endif; ?>
+document.addEventListener('DOMContentLoaded', function () {
+    <?php if (isset($_SESSION['swal_success'])): ?>
+        Swal.fire({
+            icon: 'success',
+            title: 'Success!',
+            text: <?= json_encode($_SESSION['swal_success']) ?>,
+            timer: 3000,
+            showConfirmButton: false,
+            toast: true,
+            position: 'top-end'
+        });
+        <?php unset($_SESSION['swal_success']); ?>
+    <?php endif; ?>
+    <?php if (isset($_SESSION['swal_error'])): ?>
+        Swal.fire({
+            icon: 'error',
+            title: 'Error!',
+            text: <?= json_encode($_SESSION['swal_error']) ?>,
+            confirmButtonColor: '#d33'
+        });
+        <?php unset($_SESSION['swal_error']); ?>
+    <?php endif; ?>
+});
 </script>
 
 <?php require_once __DIR__ . '/layout_footer.php'; ?>
