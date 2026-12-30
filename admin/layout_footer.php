@@ -250,7 +250,7 @@
                 if (dateInput._flatpickr) return;
                 flatpickr(dateInput, {
                     altInput: true,
-                    altFormat: 'd-m-Y',
+                    altFormat: 'd M Y',
                     dateFormat: 'Y-m-d',
                     disableMobile: true,
                     allowInput: true
@@ -266,7 +266,7 @@
                     time_24hr: false,
                     dateFormat: 'Y-m-d H:i:S',
                     altInput: true,
-                    altFormat: 'd-m-Y h:i K',
+                    altFormat: 'd M Y h:i K',
                     minuteIncrement: 1,
                     disableMobile: true,
                     allowInput: true
