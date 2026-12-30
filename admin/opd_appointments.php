@@ -6,6 +6,7 @@ $page_title = "OPD Appointment Desk";
 
 require_once __DIR__ . '/../config/tenant_db.php';
 require_once __DIR__ . '/../config/audit_helper.php';
+require_once __DIR__ . '/../config/uhid_helper.php';
 
 require_once __DIR__ . '/../config/alerts.php'; 
 
@@ -703,23 +704,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['book_appointment'])) 
 
 
 
-            // Generate UHID and create the patient master record at appointment booking for new patients.
+            // Generate UHID from org_profile mnemonic, active center code, and FY
             if ($selected_uhid === '') {
-                $apptYear = (int)date('Y', strtotime($appt_date));
-                $apptMonth = (int)date('m', strtotime($appt_date));
-                $fyStart = $apptMonth >= 4 ? $apptYear : $apptYear - 1;
-                $fyEnd = $fyStart + 1;
-                $fyCode = substr((string)$fyStart, -2) . substr((string)$fyEnd, -2);
-                $orgPrefix = 'MAX';
-                $centerCode = 'LKO';
-                try { $x = $tenant_pdo->query("SELECT mnemonic FROM org_profile LIMIT 1")->fetchColumn(); if ($x) $orgPrefix = strtoupper(trim($x)); } catch (Exception $ignore) {}
-                try { $x = $tenant_pdo->prepare("SELECT center_code FROM master_centers WHERE center_id = ?"); $x->execute([$center_id]); $v = $x->fetchColumn(); if ($v) $centerCode = strtoupper(trim($v)); } catch (Exception $ignore) {}
-                $uhidBase = $orgPrefix . '-' . $centerCode . '-' . $fyCode . '-';
-                $lastStmt = $tenant_pdo->prepare("SELECT uhid FROM patient_master WHERE org_id = ? AND center_id = ? AND uhid LIKE ? ORDER BY patient_id DESC LIMIT 1 FOR UPDATE");
-                $lastStmt->execute([$org_id, $center_id, $uhidBase . '%']);
-                $lastUhid = (string)($lastStmt->fetchColumn() ?: '');
-                $nextSerial = $lastUhid !== '' ? ((int)substr($lastUhid, strlen($uhidBase)) + 1) : 1;
-                $selected_uhid = $uhidBase . $nextSerial;
+                $selected_uhid = his_generate_uhid($tenant_pdo, $org_id, $center_id, $appt_date);
                 $newPatient = $tenant_pdo->prepare("INSERT INTO patient_master (org_id, center_id, uhid, fullname, dob, gender, age, mobile, status) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 1)");
                 $newPatient->execute([$org_id, $center_id, $selected_uhid, $patient_name, $gender, $age, $mobile]);
             }
