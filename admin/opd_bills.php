@@ -142,13 +142,13 @@ require_once __DIR__ . '/layout_header.php';
 
    $receipt=(string)($b['receipt_no']??''); $token=(string)($b['token_no']??'');
 
-   $billData=['receipt'=>$receipt,'token'=>$token,'date'=>!empty($b['visit_date'])?date('d-m-Y',strtotime($b['visit_date'])):'','name'=>$b['fullname']??'','uhid'=>$b['uhid']??'','mobile'=>$b['mobile']??'','age'=>bill_age($b),'gender'=>$b['gender']??'','doctor'=>$b['doctor_name']??'General OPD','fee'=>$fee,'discount'=>$discount,'payable'=>$payable,'paid'=>$paid,'balance'=>$balance,'mode'=>$b['payment_mode']??'','remark'=>$b['remark']??''];
+   $billData=['receipt'=>$receipt,'token'=>$token,'date'=>!empty($b['visit_date'])?date('d M Y',strtotime($b['visit_date'])):'','name'=>$b['fullname']??'','uhid'=>$b['uhid']??'','mobile'=>$b['mobile']??'','age'=>bill_age($b),'gender'=>$b['gender']??'','doctor'=>$b['doctor_name']??'General OPD','fee'=>$fee,'discount'=>$discount,'payable'=>$payable,'paid'=>$paid,'balance'=>$balance,'mode'=>$b['payment_mode']??'','remark'=>$b['remark']??''];
 
  ?>
 
  <tr><td><div class="fw-bold <?= ($receipt !== '' && (int)$receipt > 0) ? 'text-primary' : 'text-danger' ?>"><?= ($receipt !== '' && (int)$receipt > 0) ? 'R-' . bill_h($receipt) : 'UNBILLED' ?></div><div class="muted">Token: <?= bill_h($token ?: '—') ?></div></td>
 
- <td><div class="fw-semibold"><?= !empty($b['visit_date'])?bill_h(date('d-m-Y',strtotime($b['visit_date']))):'—' ?></div><div class="muted"><?= !empty($b['created_at'])?bill_h(date('h:i A',strtotime($b['created_at']))):'' ?></div></td>
+ <td><div class="fw-semibold"><?= !empty($b['visit_date'])?bill_h(date('d M Y',strtotime($b['visit_date']))):'—' ?></div><div class="muted"><?= !empty($b['created_at'])?bill_h(date('h:i A',strtotime($b['created_at']))):'' ?></div></td>
 
  <td><div class="patient-name"><?= bill_h($b['fullname']??'') ?></div><div class="muted"><?= bill_h($b['uhid']??'') ?> · <?= bill_h(bill_age($b)) ?> YRS / <?= bill_h($b['gender']??'') ?></div><div class="muted"><?= bill_h($b['mobile']??'') ?></div></td>
 
