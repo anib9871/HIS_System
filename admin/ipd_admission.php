@@ -877,7 +877,7 @@ input[type="number"], input[type="date"], input[type="datetime-local"], input[in
                                         <?php endif; ?>
                                     </td>
                                     <td class="fw-semibold text-secondary"><?= !empty($room['doctor_name']) ? 'DR. '.htmlspecialchars(preg_replace('/^(?:DR\.?\s*)+/i', '', trim((string)$room['doctor_name']))) : '-' ?></td>
-                                    <td class="text-muted font-monospace"><?= !empty($room['admission_date']) ? date('d-M-Y h:i A', strtotime($room['admission_date'])) : '-' ?></td>
+                                    <td class="text-muted font-monospace"><?= !empty($room['admission_date']) ? date('d M Y h:i A', strtotime($room['admission_date'])) : '-' ?></td>
                                     <td class="text-end pe-3">
                                         <?php if(empty($room['patient_name'])): ?>
                                             <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2 fw-bold d-inline-flex align-items-center" style="font-size: 10px;" onclick="admitToBed(<?= $room['bed_id'] ?>)">
@@ -1165,7 +1165,7 @@ input[type="number"], input[type="date"], input[type="datetime-local"], input[in
                                     <?php foreach ($today_admissions as $adm): ?>
                                     <tr class="<?= ($edit_id == $adm['ipd_id']) ? 'table-warning' : '' ?>">
                                         <td class="ps-3 fw-bold text-primary font-monospace"><?= htmlspecialchars($adm['ipd_no']) ?></td>
-                                        <td><?= date('d-m-Y h:i A', strtotime($adm['admission_date'])) ?></td>
+                                        <td><?= date('d M Y h:i A', strtotime($adm['admission_date'])) ?></td>
                                         <td>
                                             <div class="fw-bold"><?= htmlspecialchars($adm['fullname']) ?></div>
                                             <small class="text-muted"><?= htmlspecialchars($adm['uhid']) ?> | <?= htmlspecialchars($adm['mobile']) ?></small><br>
