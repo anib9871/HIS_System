@@ -1628,7 +1628,7 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                     </div>
                     <div class="col-md-6">
                         <label class="form-label small fw-bold mb-1">PAYMENT DATE</label>
-                        <input type="datetime-local" name="payment_date" class="form-control compact-input keep-case" value="<?= date('Y-m-d\TH:i') ?>" required>
+                        <input type="text" name="payment_date" id="pay_payment_date" class="form-control compact-input keep-case js-datetime-picker" value="<?= date('Y-m-d H:i:s') ?>" placeholder="DD MMM YYYY HH:MM AM/PM" autocomplete="off" required>
                     </div>
                 </div>
 
@@ -1972,6 +1972,18 @@ function addChargeRow() {
     const firstRow = container.querySelector('.charge-entry-row');
     if (!firstRow) return;
     const clone = firstRow.cloneNode(true);
+    // Clean up any cloned Flatpickr altInput elements so cloned row initializes cleanly
+    clone.querySelectorAll('input.flatpickr-input[readonly], input.form-control.input').forEach(altEl => {
+        if (!altEl.classList.contains('row-date')) altEl.remove();
+    });
+    const dateEl = clone.querySelector('.row-date');
+    if (dateEl) {
+        dateEl.classList.remove('flatpickr-input');
+        dateEl.type = 'date';
+        dateEl.style.display = '';
+        dateEl.value = '<?= date('Y-m-d') ?>';
+        delete dateEl._flatpickr;
+    }
     const srvSel = clone.querySelector('.row-service');
     const headSel = clone.querySelector('.row-head');
     const partEl = clone.querySelector('.row-particulars');
@@ -1988,6 +2000,15 @@ function addChargeRow() {
     if (hint) hint.classList.add('d-none');
     setRowMasterLock(clone, false);
     container.appendChild(clone);
+    if (dateEl && typeof flatpickr !== 'undefined') {
+        flatpickr(dateEl, {
+            altInput: true,
+            altFormat: 'd M Y',
+            dateFormat: 'Y-m-d',
+            disableMobile: true,
+            allowInput: true
+        });
+    }
     updateRowRemoveButtons();
     srvSel?.focus();
 }
