@@ -3,6 +3,7 @@
 $page_title = "Patient Master";
 require_once __DIR__ . '/../config/tenant_db.php';
 require_once __DIR__ . '/../config/alerts.php'; 
+require_once __DIR__ . '/../config/uhid_helper.php';
 
 if (session_status() === PHP_SESSION_NONE) session_start();
 $org_id = (int)($_SESSION['org_id'] ?? 1);
@@ -12,26 +13,12 @@ $center_id = (int)($_SESSION['center_id'] ?? 1);
 // 1. SMART FINANCIAL YEAR & UHID GENERATION
 // ==============================================================
 function getCurrentFY($tenant_pdo, $org_id, $center_id, $visit_date = null) {
-    if (!$visit_date) $visit_date = date('Y-m-d');
-    $time = strtotime($visit_date);
-    $m = (int)date('m', $time); $y = (int)date('y', $time);
-    if ($m >= 4) return sprintf("%02d%02d", $y, $y + 1); 
-    return sprintf("%02d%02d", $y - 1, $y); 
+    return his_get_fy_code($tenant_pdo, (int)$org_id, (int)$center_id, $visit_date);
 }
 
-function generateSecureUHID($tenant_pdo, $center_id, $fy_code) {
-    $org_prefix = 'MAX'; $center_code = 'LKO';
-    try {
-        if ($f = $tenant_pdo->query("SELECT mnemonic FROM org_profile LIMIT 1")->fetchColumn()) $org_prefix = strtoupper(trim($f));
-        $center_stmt = $tenant_pdo->prepare("SELECT center_code FROM master_centers WHERE center_id = ?");
-        $center_stmt->execute([$center_id]);
-        if ($c = $center_stmt->fetchColumn()) $center_code = strtoupper(trim($c));
-    } catch (Exception $e) {}
-    $uhid_base = "{$org_prefix}-{$center_code}-{$fy_code}-";
-    $stmt = $tenant_pdo->prepare("SELECT uhid FROM patient_master WHERE uhid LIKE ? ORDER BY patient_id DESC LIMIT 1 FOR UPDATE");
-    $stmt->execute([$uhid_base . '%']);
-    $last_uhid = $stmt->fetchColumn();
-    return $uhid_base . ($last_uhid ? ((int)str_replace($uhid_base, '', $last_uhid) + 1) : 1);
+function generateSecureUHID($tenant_pdo, $center_id, $fy_code, $org_id = null) {
+    $resolvedOrgId = $org_id !== null ? (int)$org_id : (int)($_SESSION['org_id'] ?? 1);
+    return his_generate_uhid($tenant_pdo, $resolvedOrgId, (int)$center_id, null, (string)$fy_code);
 }
 
 // ==============================================================
