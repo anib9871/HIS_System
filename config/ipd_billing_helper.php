@@ -179,6 +179,21 @@ if (!function_exists('his_ensure_ipd_financial_schema')) {
         ");
 
         $pdo->exec("
+            CREATE TABLE IF NOT EXISTS master_ipd_units (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                org_id INT NOT NULL DEFAULT 1,
+                center_id INT NOT NULL DEFAULT 1,
+                unit_name VARCHAR(60) NOT NULL,
+                status TINYINT(1) NOT NULL DEFAULT 1,
+                created_by INT NULL DEFAULT NULL,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                UNIQUE KEY uq_ipd_unit_name (org_id, center_id, unit_name),
+                KEY idx_ipd_unit_scope (org_id, center_id, status)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        ");
+
+        $pdo->exec("
             CREATE TABLE IF NOT EXISTS ipd_charge_tariff_master (
                 tariff_id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
                 org_id INT NOT NULL DEFAULT 1,
@@ -1218,6 +1233,57 @@ if (!function_exists('his_fetch_patient_ipd_charges_catalog')) {
     }
 }
 
+if (!function_exists('his_ensure_default_ipd_units')) {
+    function his_ensure_default_ipd_units(PDO $pdo, int $orgId, int $centerId, int $userId = 0): void
+    {
+        his_ensure_ipd_financial_schema($pdo);
+        $countStmt = $pdo->prepare("SELECT COUNT(*) FROM master_ipd_units WHERE org_id = ? AND center_id = ?");
+        $countStmt->execute([$orgId, $centerId]);
+        if ((int)$countStmt->fetchColumn() > 0) {
+            return;
+        }
+
+        $defaults = ['DAY', 'HOUR', 'SHIFT', 'VISIT', 'UNIT', 'BED DAY', 'CYCLE', 'SESSION', 'TEST', 'PROCEDURE', 'BOTTLE', 'PACK'];
+        try {
+            $usedStmt = $pdo->prepare("
+                SELECT DISTINCT UPPER(TRIM(unit_label)) AS u
+                FROM ipd_charge_tariff_master
+                WHERE org_id = ? AND center_id = ? AND unit_label IS NOT NULL AND TRIM(unit_label) != ''
+            ");
+            $usedStmt->execute([$orgId, $centerId]);
+            foreach ($usedStmt->fetchAll(PDO::FETCH_COLUMN) as $existingUnit) {
+                $clean = strtoupper(trim((string)$existingUnit));
+                if ($clean !== '' && !in_array($clean, $defaults, true)) {
+                    $defaults[] = $clean;
+                }
+            }
+        } catch (Throwable $ignored) {}
+
+        $ins = $pdo->prepare("
+            INSERT IGNORE INTO master_ipd_units (org_id, center_id, unit_name, status, created_by)
+            VALUES (?, ?, ?, 1, ?)
+        ");
+        foreach ($defaults as $unitName) {
+            $ins->execute([$orgId, $centerId, $unitName, $userId > 0 ? $userId : null]);
+        }
+    }
+}
+
+if (!function_exists('his_fetch_ipd_units')) {
+    function his_fetch_ipd_units(PDO $pdo, int $orgId, int $centerId, bool $activeOnly = true, int $userId = 0): array
+    {
+        his_ensure_default_ipd_units($pdo, $orgId, $centerId, $userId);
+        $sql = "SELECT id, unit_name, status FROM master_ipd_units WHERE org_id = ? AND center_id = ?";
+        if ($activeOnly) {
+            $sql .= " AND status = 1";
+        }
+        $sql .= " ORDER BY unit_name ASC";
+        $st = $pdo->prepare($sql);
+        $st->execute([$orgId, $centerId]);
+        return $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    }
+}
+
 if (!function_exists('his_resolve_doctor_ipd_rate')) {
     function his_resolve_doctor_ipd_rate(
         PDO $pdo,
@@ -1639,5 +1705,56 @@ if (!function_exists('his_get_ipd_charge_head_totals')) {
             ];
         }
         return $out;
+    }
+}
+
+if (!function_exists('his_ensure_default_ipd_units')) {
+    function his_ensure_default_ipd_units(PDO $pdo, int $orgId, int $centerId, int $userId = 0): void
+    {
+        his_ensure_ipd_financial_schema($pdo);
+        $countStmt = $pdo->prepare("SELECT COUNT(*) FROM master_ipd_units WHERE org_id = ? AND center_id = ?");
+        $countStmt->execute([$orgId, $centerId]);
+        if ((int)$countStmt->fetchColumn() > 0) {
+            return;
+        }
+
+        $defaults = ['DAY', 'HOUR', 'SHIFT', 'VISIT', 'UNIT', 'BED DAY', 'CYCLE', 'SESSION', 'TEST', 'PROCEDURE', 'BOTTLE', 'PACK'];
+        try {
+            $usedStmt = $pdo->prepare("
+                SELECT DISTINCT UPPER(TRIM(unit_label)) AS u
+                FROM ipd_charge_tariff_master
+                WHERE org_id = ? AND center_id = ? AND unit_label IS NOT NULL AND TRIM(unit_label) != ''
+            ");
+            $usedStmt->execute([$orgId, $centerId]);
+            foreach ($usedStmt->fetchAll(PDO::FETCH_COLUMN) as $existingUnit) {
+                $clean = strtoupper(trim((string)$existingUnit));
+                if ($clean !== '' && !in_array($clean, $defaults, true)) {
+                    $defaults[] = $clean;
+                }
+            }
+        } catch (Throwable $ignored) {}
+
+        $ins = $pdo->prepare("
+            INSERT IGNORE INTO master_ipd_units (org_id, center_id, unit_name, status, created_by)
+            VALUES (?, ?, ?, 1, ?)
+        ");
+        foreach ($defaults as $unitName) {
+            $ins->execute([$orgId, $centerId, $unitName, $userId > 0 ? $userId : null]);
+        }
+    }
+}
+
+if (!function_exists('his_fetch_ipd_units')) {
+    function his_fetch_ipd_units(PDO $pdo, int $orgId, int $centerId, bool $activeOnly = true, int $userId = 0): array
+    {
+        his_ensure_default_ipd_units($pdo, $orgId, $centerId, $userId);
+        $sql = "SELECT id, unit_name, status FROM master_ipd_units WHERE org_id = ? AND center_id = ?";
+        if ($activeOnly) {
+            $sql .= " AND status = 1";
+        }
+        $sql .= " ORDER BY unit_name ASC";
+        $st = $pdo->prepare($sql);
+        $st->execute([$orgId, $centerId]);
+        return $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
     }
 }
