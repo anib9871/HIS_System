@@ -2,6 +2,7 @@
 // admin/opd_doctor.php
 $page_title = "Doctor Desk";
 require_once __DIR__ . '/../config/tenant_db.php';
+require_once __DIR__ . '/../config/audit_helper.php';
 require_once __DIR__ . '/../config/alerts.php';
 
 $org_id    = (int)($_SESSION['org_id'] ?? 1);
@@ -542,6 +543,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $tenant_pdo->prepare("UPDATE opd_queue_tracking SET status = 'Inside Cabin', in_time = COALESCE(in_time, NOW()), waiting_since = COALESCE(waiting_since, NOW()) WHERE visit_id = ? AND org_id = ? AND center_id = ?")
                         ->execute([$visit_id, $org_id, $center_id]);
                 } catch (Exception $e) {}
+                audit_log_event($tenant_pdo, ['org_id'=>$org_id,'center_id'=>$center_id,'module_name'=>'OPD DOCTOR DESK','action_type'=>'UPDATE','table_name'=>'opd_visits','record_id'=>$visit_id,'patient_id'=>$visit_row['patient_id'],'reason'=>'Doctor started consultation','changes'=>[['field_name'=>'status','old_value'=>$visit_row['status'],'new_value'=>'Inside Cabin']]]);
                 $success = 'CONSULTATION STARTED.';
             } else {
                 $symptoms          = trim($_POST['symptoms'] ?? '');
@@ -559,7 +561,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if (preg_match('/^\d{2}-\d{2}-\d{4}$/', $follow_up_raw)) {
                     $follow_up = DateTime::createFromFormat('d-m-Y', $follow_up_raw)->format('Y-m-d');
                 } elseif (preg_match('/^\d{4}-\d{2}-\d{2}$/', $follow_up_raw)) {
-                    $follow_up = $follow_up_raw; 
+                    $follow_up = $follow_up_raw;
+                } elseif ($follow_up_raw !== '' && ($fuObj = DateTime::createFromFormat('d M Y', $follow_up_raw))) {
+                    $follow_up = $fuObj->format('Y-m-d');
                 }
 
                 $vitals_raw = trim((string)($_POST['vitals_json'] ?? '{}'));
@@ -668,6 +672,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             ->execute([$visit_id, $org_id, $center_id]);
                     } catch (Exception $e) {}
 
+                    audit_log_event($tenant_pdo, ['org_id'=>$org_id,'center_id'=>$center_id,'module_name'=>'OPD DOCTOR DESK','action_type'=>'UPDATE','table_name'=>'opd_visits','record_id'=>$visit_id,'patient_id'=>$visit_row['patient_id'],'reason'=>'Doctor completed consultation and saved prescription','changes'=>[['field_name'=>'symptoms','old_value'=>null,'new_value'=>$symptoms],['field_name'=>'diagnosis','old_value'=>null,'new_value'=>$diagnosis],['field_name'=>'prescription','old_value'=>null,'new_value'=>$prescription],['field_name'=>'status','old_value'=>$visit_row['status'],'new_value'=>'Completed']]]);
                     $success = 'PRESCRIPTION SAVED SUCCESSFULLY.';
                     $show_print_modal = true; // SHOW PRINT PREVIEW
                 } else {
@@ -676,6 +681,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         SET doctor_id = ?, symptoms = ?, vitals_json = ?, diagnosis = ?, investigations = ?, advice = ?, custom_fields_json = ?, prescription = ?, prescription_json = ?, doctor_notes = ?, follow_up_date = ?
                         WHERE visit_id = ? AND org_id = ? AND center_id = ?
                     ")->execute([$save_doctor_id, $symptoms, $vitals_json, $diagnosis, $investigations, $advice, $custom_fields_json, $prescription, $prescription_json, $doctor_notes, $follow_up, $visit_id, $org_id, $center_id]);
+                    audit_log_event($tenant_pdo, ['org_id'=>$org_id,'center_id'=>$center_id,'module_name'=>'OPD DOCTOR DESK','action_type'=>'UPDATE','table_name'=>'opd_visits','record_id'=>$visit_id,'patient_id'=>$visit_row['patient_id'],'reason'=>'Doctor updated consultation','changes'=>[['field_name'=>'symptoms','old_value'=>null,'new_value'=>$symptoms],['field_name'=>'diagnosis','old_value'=>null,'new_value'=>$diagnosis],['field_name'=>'prescription','old_value'=>null,'new_value'=>$prescription]]]);
                     $success = 'CONSULTATION SAVED.';
                 }
             }
@@ -1060,7 +1066,7 @@ input[type="number"], textarea { text-transform: none; }
         <div class="col-6 col-md-3"><div class="dd-stat"><div class="num text-primary"><?= count($visit_list) ?></div><div class="lbl">INSIDE CABIN PATIENTS</div></div></div>
         <div class="col-6 col-md-3"><div class="dd-stat"><div class="num text-info"><?= count($visit_list) ?></div><div class="lbl">READY FOR CONSULTATION</div></div></div>
         <div class="col-6 col-md-3"><div class="dd-stat"><div class="num text-warning">0</div><div class="lbl">WAITING OUTSIDE</div></div></div>
-        <div class="col-6 col-md-3"><div class="dd-stat"><div class="num text-success"><?= date('d-m-Y') ?></div><div class="lbl">DATE</div></div></div>
+        <div class="col-6 col-md-3"><div class="dd-stat"><div class="num text-success"><?= date('d M Y') ?></div><div class="lbl">DATE</div></div></div>
     </div>
 
     <div class="row g-3">
@@ -1223,10 +1229,10 @@ input[type="number"], textarea { text-transform: none; }
                                     <?php 
                                         $disp_follow_up = '';
                                         if (!empty($selected['follow_up_date'])) {
-                                            $disp_follow_up = date('d-m-Y', strtotime($selected['follow_up_date']));
+                                            $disp_follow_up = date('d M Y', strtotime($selected['follow_up_date']));
                                         } else {
                                             // DEFAULT TO 5 DAYS AHEAD IF EMPTY
-                                            $disp_follow_up = date('d-m-Y', strtotime('+5 days'));
+                                            $disp_follow_up = date('d M Y', strtotime('+5 days'));
                                         }
                                     ?>
                                     <div class="input-group input-group-sm followup-date-group">
@@ -1602,7 +1608,7 @@ input[type="number"], textarea { text-transform: none; }
                         <div class="col-md-6">
                             <div class="card border shadow-sm h-100" style="border-radius:10px;">
                                 <div class="card-header bg-white py-2 d-flex justify-content-between align-items-center">
-                                    <span class="fw-bold text-primary"><i class="bi bi-calendar-check me-1"></i> <?= date('d-m-Y', strtotime($pv['visit_date'])) ?></span>
+                                    <span class="fw-bold text-primary"><i class="bi bi-calendar-check me-1"></i> <?= date('d M Y', strtotime($pv['visit_date'])) ?></span>
                                     <span class="badge bg-secondary"><?= htmlspecialchars($pv['status']) ?></span>
                                 </div>
                                 <div class="card-body" style="font-size:11px;">
@@ -2408,7 +2414,7 @@ function prepareDoctorSave() {
     return true; 
 }
 
-// SMART PARSER: Template values handle karta hai (Chahe wo JSON ho ya Comma-separated)
+// SMART PARSER: Handles template values (both JSON and comma-separated formats)
 async function applyPrescriptionTemplate(isAutoLoad = false) {
     const templateId = document.getElementById('prescription_template_id')?.value || '';
     if (!templateId) { 
@@ -2533,7 +2539,7 @@ document.addEventListener('DOMContentLoaded', function() {
         if (best && best.score > 0) { templateSelect.value = best.value; }
     }
     
-    // BACKEND SE AUTOMATICALLY DROPDOWN OPTIONS KO FILTER KAR DIYA JAYEGA!
+    // Dropdown options will be automatically filtered from the backend
     applyPrescriptionTemplate(true);
     
     syncPrescription();
