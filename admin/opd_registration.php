@@ -5,6 +5,7 @@ date_default_timezone_set('Asia/Kolkata');
 $page_title = "OPD Payment";
 require_once __DIR__ . '/../config/tenant_db.php';
 require_once __DIR__ . '/../config/audit_helper.php';
+require_once __DIR__ . '/../config/uhid_helper.php';
 require_once __DIR__ . '/../config/alerts.php'; 
 
 // ==============================================================
@@ -27,18 +28,7 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'refresh_masters') {
 // SMART FINANCIAL YEAR LOGIC
 // ==============================================================
 function getCurrentFY($tenant_pdo, $org_id, $center_id, $visit_date = null) {
-    if (!$visit_date) $visit_date = date('Y-m-d');
-    $time = strtotime($visit_date);
-    $m = (int)date('m', $time);
-    $y = (int)date('y', $time);
-    $Y_full = (int)date('Y', $time);
-    
-    if ($m >= 4) {
-        $fy_code = sprintf("%02d%02d", $y, $y + 1); 
-    } else {
-        $fy_code = sprintf("%02d%02d", $y - 1, $y); 
-    }
-    return $fy_code;
+    return his_get_fy_code($tenant_pdo, (int)$org_id, (int)$center_id, $visit_date);
 }
 
 // Format FY code to include hyphen (e.g. 2627 -> 26-27)
@@ -260,29 +250,9 @@ try {
 
 // UHID is generated only during successful registration (not while booking an appointment), so unused appointments do not consume patient IDs.
 // --- SECURE UHID GENERATOR ---
-function generateSecureUHID($tenant_pdo, $center_id, $fy_code) {
-    $org_prefix = 'MAX';
-    try {
-        $org_stmt = $tenant_pdo->query("SELECT mnemonic FROM org_profile LIMIT 1");
-        $fetch_org = $org_stmt->fetchColumn();
-        if (!empty($fetch_org)) $org_prefix = strtoupper(trim($fetch_org));
-    } catch (Exception $e) {}
-
-    $center_code = 'LKO';
-    try {
-        $center_stmt = $tenant_pdo->prepare("SELECT center_code FROM master_centers WHERE center_id = ?");
-        $center_stmt->execute([$center_id]);
-        $fetch_center = $center_stmt->fetchColumn();
-        if (!empty($fetch_center)) $center_code = strtoupper(trim($fetch_center));
-    } catch (Exception $e) {}
-
-    $uhid_base = "{$org_prefix}-{$center_code}-{$fy_code}-";
-    $stmt = $tenant_pdo->prepare("SELECT uhid FROM patient_master WHERE uhid LIKE ? ORDER BY patient_id DESC LIMIT 1 FOR UPDATE");
-    $stmt->execute([$uhid_base . '%']);
-    $last_uhid = $stmt->fetchColumn();
-
-    $next_serial = $last_uhid ? ((int)str_replace($uhid_base, '', $last_uhid) + 1) : 1;
-    return $uhid_base . $next_serial;
+function generateSecureUHID($tenant_pdo, $center_id, $fy_code, $org_id = null) {
+    $resolvedOrgId = $org_id !== null ? (int)$org_id : (int)($_SESSION['org_id'] ?? 1);
+    return his_generate_uhid($tenant_pdo, $resolvedOrgId, (int)$center_id, null, (string)$fy_code);
 }
 
 // Handle Edit Fetch
@@ -309,16 +279,7 @@ if ($appointment_id > 0 && $edit_visit_id <= 0) {
             $lockAppt->execute([$appointment_id, $org_id, $center_id]);
             $lockedAppt = $lockAppt->fetch(PDO::FETCH_ASSOC);
             if ($lockedAppt && empty($lockedAppt['uhid'])) {
-                $fyTs = strtotime((string)$lockedAppt['appointment_date']);
-                $fyYear = (int)date('Y', $fyTs); $fyMonth = (int)date('m', $fyTs);
-                $fyStart = $fyMonth >= 4 ? $fyYear : $fyYear - 1; $fyCode = substr((string)$fyStart, -2) . substr((string)($fyStart + 1), -2);
-                $orgPrefix = 'MAX'; $centerCode = 'LKO';
-                try { $x = $tenant_pdo->query("SELECT mnemonic FROM org_profile LIMIT 1")->fetchColumn(); if ($x) $orgPrefix = strtoupper(trim($x)); } catch (Exception $ignore) {}
-                try { $x = $tenant_pdo->prepare("SELECT center_code FROM master_centers WHERE center_id = ?"); $x->execute([$center_id]); $v = $x->fetchColumn(); if ($v) $centerCode = strtoupper(trim($v)); } catch (Exception $ignore) {}
-                $base = $orgPrefix . '-' . $centerCode . '-' . $fyCode . '-';
-                $last = $tenant_pdo->prepare("SELECT uhid FROM patient_master WHERE org_id = ? AND center_id = ? AND uhid LIKE ? ORDER BY patient_id DESC LIMIT 1 FOR UPDATE");
-                $last->execute([$org_id, $center_id, $base . '%']); $lastUhid = (string)($last->fetchColumn() ?: '');
-                $serial = $lastUhid !== '' ? ((int)substr($lastUhid, strlen($base)) + 1) : 1; $newUhid = $base . $serial;
+                $newUhid = his_generate_uhid($tenant_pdo, $org_id, $center_id, (string)$lockedAppt['appointment_date']);
                 $newPatient = $tenant_pdo->prepare("INSERT INTO patient_master (org_id, center_id, uhid, fullname, dob, gender, age, mobile, status) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, 1)");
                 $newPatient->execute([$org_id, $center_id, $newUhid, $lockedAppt['patient_name'], $lockedAppt['gender'], (int)$lockedAppt['age'], preg_replace('/\D+/', '', (string)$lockedAppt['mobile'])]);
                 $tenant_pdo->prepare("UPDATE opd_appointments SET uhid = ? WHERE appointment_id = ? AND org_id = ? AND center_id = ? AND (uhid IS NULL OR uhid = '')")->execute([$newUhid, $appointment_id, $org_id, $center_id]);
