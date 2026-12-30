@@ -11,6 +11,7 @@ if (session_status() === PHP_SESSION_NONE) {
 $page_title = "Organization Profile";
 
 require_once __DIR__ . '/../config/tenant_db.php';
+require_once __DIR__ . '/../config/uhid_helper.php';
 
 // 1. Ensure table and columns exist safely
 try {
@@ -59,7 +60,7 @@ try {
 // 2. Handle Form Submission & Update
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_org'])) {
     $org_name = trim($_POST['org_name'] ?? '');
-    $mnemonic = strtoupper(trim($_POST['mnemonic'] ?? ''));
+    $mnemonic = strtoupper(preg_replace('/[^A-Z0-9]/i', '', trim($_POST['mnemonic'] ?? '')));
     $tagline  = trim($_POST['tagline'] ?? '');
     $email    = trim($_POST['email'] ?? '');
     $phone    = trim($_POST['phone'] ?? '');
@@ -136,6 +137,9 @@ try {
 
 $val_org_name = $org['org_name'] ?? ($_SESSION['org_name'] ?? '');
 $val_mnemonic = $org['mnemonic'] ?? ($_SESSION['mnemonic'] ?? '');
+$preview_center_code = his_get_center_code($tenant_pdo, (int)($_SESSION['center_id'] ?? 1));
+$preview_fy_code = his_get_fy_code($tenant_pdo, (int)($_SESSION['org_id'] ?? 1), (int)($_SESSION['center_id'] ?? 1));
+$preview_org_code = his_clean_uhid_segment($val_mnemonic, his_get_org_mnemonic($tenant_pdo), 4);
 
 require_once __DIR__ . '/layout_header.php';
 ?>
@@ -177,8 +181,11 @@ require_once __DIR__ . '/layout_header.php';
                                 <label class="form-label small fw-semibold text-secondary mb-1">
                                     Mnemonic / Code <span class="text-muted font-monospace" style="font-size: 0.7rem;">(Max 4 Chars)</span>
                                 </label>
-                                <input type="text" name="mnemonic" id="mnemonic_input" class="form-control form-control-sm fw-bold text-primary font-monospace" 
+                                <input type="text" name="mnemonic" id="mnemonic_input" class="form-control form-control-sm fw-bold text-primary font-monospace text-uppercase" 
                                        value="<?= htmlspecialchars($val_mnemonic) ?>" maxlength="4" oninput="checkMnemonicLength(this)">
+                                <div class="text-muted mt-1" style="font-size: 0.7rem;">
+                                    UHID Format: <span id="uhid_preview" class="fw-bold font-monospace text-dark"><?= htmlspecialchars("{$preview_org_code}-{$preview_center_code}-{$preview_fy_code}-1") ?></span>
+                                </div>
                             </div>
                         </div>
                     </div>
@@ -258,8 +265,11 @@ require_once __DIR__ . '/layout_header.php';
 
 <script>
 // Logic to limit Mnemonic field length using SweetAlert
+const previewCenterCode = <?= json_encode($preview_center_code) ?>;
+const previewFyCode = <?= json_encode($preview_fy_code) ?>;
+
 function checkMnemonicLength(input) {
-    input.value = input.value.toUpperCase();
+    input.value = input.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (input.value.length > 4) {
         Swal.fire({
             icon: 'warning',
@@ -271,6 +281,11 @@ function checkMnemonicLength(input) {
             position: 'top-end'
         });
         input.value = input.value.substring(0, 4);
+    }
+    const prevEl = document.getElementById('uhid_preview');
+    if (prevEl) {
+        const code = input.value || 'ORG';
+        prevEl.textContent = `${code}-${previewCenterCode}-${previewFyCode}-1`;
     }
 }
 
