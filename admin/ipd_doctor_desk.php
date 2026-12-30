@@ -636,7 +636,7 @@ input[type="number"], textarea { text-transform: none; }
                             </div>
                             <div class="text-end d-flex flex-column align-items-end">
                                 <div class="fw-bold text-danger fs-6">WARD: <?= htmlspecialchars($selected['room_no'] . ' - ' .$selected['bed_no']) ?></div>
-                                <div class="small text-muted mb-1" style="font-size:8px;">ADMITTED ON: <?= date('d-m-Y', strtotime($selected['admission_date'])) ?></div>
+                                <div class="small text-muted mb-1" style="font-size:8px;">ADMITTED ON: <?= date('d M Y', strtotime($selected['admission_date'])) ?></div>
                                 <div class="d-flex gap-1 mt-1">
                                     <a href="ipd_doctor_desk.php?ipd_id=<?= (int)$selected_ipd_id ?>&doctor_id=<?= (int)$doctor_id ?>" class="btn btn-sm btn-outline-primary fw-bold" style="font-size:10px; padding:4px 8px;"><i class="bi bi-arrow-clockwise me-1"></i> REFRESH</a>
                                     <button type="button" class="btn btn-sm btn-primary fw-bold" data-bs-toggle="modal" data-bs-target="#combinedConsultationModal" onclick="prepareNewWardRound()" style="font-size:10px; padding:4px 10px;">
@@ -655,7 +655,7 @@ input[type="number"], textarea { text-transform: none; }
                                 <?php foreach($past_rounds as$rnd): ?>
                                     <div class="bg-white border rounded p-3 mb-3 shadow-sm">
                                         <div class="d-flex justify-content-between align-items-center mb-2 border-bottom pb-2">
-                                            <span class="fw-bold text-primary"><i class="bi bi-calendar-check me-1"></i> <?= date('d-M-Y h:i A', strtotime($rnd['round_date'])) ?></span>
+                                            <span class="fw-bold text-primary"><i class="bi bi-calendar-check me-1"></i> <?= date('d M Y h:i A', strtotime($rnd['round_date'])) ?></span>
                                             <button type="button" class="btn btn-sm btn-outline-success py-0 px-2" onclick="copyPastNotes(<?= htmlspecialchars($rnd['prescription_json'], ENT_QUOTES, 'UTF-8') ?>)" style="font-size:9px;">
                                                 <i class="bi bi-files me-1"></i> COPY MEDICINES
                                             </button>
