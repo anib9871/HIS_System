@@ -124,6 +124,7 @@ $module_hierarchy = [
 
             'masters_doctor_tariff' => ['name' => 'Doctor Tariff Master', 'desc' => 'Doctor consultation charges & rates'],
             'masters_ipd_tariff' => ['name' => 'IPD Charge & Tariff Master', 'desc' => 'Bed, nursing, oxygen & IPD charge rates'],
+            'masters_ipd_units' => ['name' => 'IPD Unit Master', 'desc' => 'Billing & tariff units for IPD charges (Day, Hour, Shift, etc.)'],
 
         ]
 
@@ -274,6 +275,7 @@ $flat_submenus = [
 
     'masters_doctor_tariff' => 'Doctor Tariff Master',
     'masters_ipd_tariff' => 'IPD Charge & Tariff Master',
+    'masters_ipd_units' => 'IPD Unit Master',
 
     'rx_units' => 'Unit Master',
 
