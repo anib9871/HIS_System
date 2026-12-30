@@ -770,7 +770,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['register_patient'])) 
                     'paid'         => $total_paid,
                     'status'       => $pay_status,
                     'return'       => $change_ret,
-                    'date_time'    => date('d-m-Y', strtotime($payment_date)) . ' ' . date('h:i A'),
+                    'date_time'    => date('d M Y', strtotime($payment_date)) . ' ' . date('h:i A'),
                     'payment_date' => $payment_date,
                     'remark'       => $remark
                 ];
@@ -1336,7 +1336,7 @@ body:has(.opd-payment-hero) .form-control:focus,body:has(.opd-payment-hero) .for
                             $current_dob = $edit_data['dob'] ?? ($appointment_prefill['master_dob'] ?? ($appointment_prefill['dob'] ?? ''));
                             $current_age = $edit_data['age'] ?? ($appointment_prefill['master_age'] ?? ($appointment_prefill['age'] ?? ''));
 
-                            // Fix: Agar DOB blank hai lekin Age majood hai (Appointment se), toh DOB calculate karke set karein
+                            // Fix: If DOB is blank but Age is available (from appointment), calculate and set DOB
                             if ($current_dob === '' && $current_age !== '') {
                                 $base_date = $edit_data['visit_date'] ?? ($appointment_prefill['appointment_date'] ?? date('Y-m-d'));
                                 $current_dob = date('Y-m-d', strtotime($base_date . " -{$current_age} years"));
@@ -1510,7 +1510,7 @@ body:has(.opd-payment-hero) .form-control:focus,body:has(.opd-payment-hero) .for
                                         <?php endif; ?>
                                     </td>
                                     <td>
-                                        <div class="fw-semibold text-dark"><?= !empty($tv['visit_date']) ? date('d-m-Y', strtotime($tv['visit_date'])) : '' ?></div>
+                                        <div class="fw-semibold text-dark"><?= !empty($tv['visit_date']) ? date('d M Y', strtotime($tv['visit_date'])) : '' ?></div>
                                         <?php if (!empty($tv['created_at'])): ?>
                                             <small class="text-muted"><?= date('h:i A', strtotime($tv['created_at'])) ?></small>
                                         <?php endif; ?>
@@ -1565,7 +1565,7 @@ body:has(.opd-payment-hero) .form-control:focus,body:has(.opd-payment-hero) .for
                                             <?= htmlspecialchars(json_encode((string)($tv['token_no'] ?? 0)), ENT_QUOTES, 'UTF-8') ?>,
                                             <?= htmlspecialchars(json_encode($list_fy_formatted . '/' . str_pad((int)($tv['receipt_no'] ?? 0), 2, '0', STR_PAD_LEFT)), ENT_QUOTES, 'UTF-8') ?>,
                                             <?= htmlspecialchars(json_encode($tv['remark'] ?? ''), ENT_QUOTES, 'UTF-8') ?>,
-                                            <?= htmlspecialchars(json_encode((!empty($tv['payment_date']) ? date('d-m-Y', strtotime($tv['payment_date'])) : date('d-m-Y', strtotime($tv['visit_date'] ?? 'now'))) . ' ' . (!empty($tv['created_at']) ? date('h:i A', strtotime($tv['created_at'])) : date('h:i A'))), ENT_QUOTES, 'UTF-8') ?>,
+                                            <?= htmlspecialchars(json_encode((!empty($tv['payment_date']) ? date('d M Y', strtotime($tv['payment_date'])) : date('d M Y', strtotime($tv['visit_date'] ?? 'now'))) . ' ' . (!empty($tv['created_at']) ? date('h:i A', strtotime($tv['created_at'])) : date('h:i A'))), ENT_QUOTES, 'UTF-8') ?>,
                                             <?= htmlspecialchars(json_encode($tv['payment_breakdown'] ?? ''), ENT_QUOTES, 'UTF-8') ?>,
                                             <?= htmlspecialchars(json_encode($tv['amount_paid'] ?? 0), ENT_QUOTES, 'UTF-8') ?>,
                                             <?= htmlspecialchars(json_encode($tv['change_return'] ?? 0), ENT_QUOTES, 'UTF-8') ?>,
@@ -1599,7 +1599,7 @@ body:has(.opd-payment-hero) .form-control:focus,body:has(.opd-payment-hero) .for
                 <div class="row g-2 align-items-end mb-2">
                     <div class="col-6">
                         <label for="payment_date_picker" class="form-label small fw-semibold text-secondary mb-1">Payment Date</label>
-                        <input type="text" class="form-control form-control-sm" id="payment_date_picker" value="<?= htmlspecialchars(date('d-m-Y', strtotime($edit_data['payment_date'] ?? date('Y-m-d')))) ?>" placeholder="DD-MM-YYYY" autocomplete="off" required>
+                        <input type="text" class="form-control form-control-sm" id="payment_date_picker" value="<?= htmlspecialchars(date('Y-m-d', strtotime($edit_data['payment_date'] ?? date('Y-m-d')))) ?>" placeholder="30 Dec 2026" autocomplete="off" required>
                     </div>
                     <div class="col-6 d-flex align-items-center justify-content-end pb-1">
                         <div class="text-end"><span class="fw-semibold text-secondary small d-block">Tariff Amount:</span><strong class="text-dark" id="modalTariffAmount">₹0.00</strong></div>
@@ -2561,8 +2561,9 @@ document.addEventListener('DOMContentLoaded', function() {
         if (isNewAppointmentPayment) paymentDateHidden.value = browserTodayIso;
 
         flatpickr(paymentDateInput, {
-            altInput: false,
-            dateFormat: 'd-m-Y',
+            altInput: true,
+            altFormat: 'd M Y',
+            dateFormat: 'Y-m-d',
             defaultDate: isNewAppointmentPayment ? browserToday : (paymentDateHidden.value || new Date()),
             disableMobile: true,
             allowInput: false,
