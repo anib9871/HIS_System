@@ -208,7 +208,7 @@ function audit_color($value) {
           <tr><td colspan="9" class="text-center text-muted py-4">No audit activities found.</td></tr>
         <?php else: foreach ($logs as $log): ?>
           <tr>
-            <td class="text-nowrap"><?= audit_e(date('d-M-Y h:i:s A', strtotime($log['changed_at']))) ?></td>
+            <td class="text-nowrap"><?= audit_e(date('d M Y h:i:s A', strtotime($log['changed_at']))) ?></td>
             <td><strong><?= audit_e($log['user_name']) ?></strong><div class="text-muted"><?= audit_e($log['user_role']) ?> · #<?= (int)$log['user_id'] ?></div></td>
             <td><?= audit_e($log['module_name']) ?><div class="text-muted"><?= audit_e($log['table_name']) ?></div></td>
             <td><span class="badge text-bg-<?= audit_color($log['action_type']) ?>"><?= audit_e($log['action_type']) ?></span></td>
