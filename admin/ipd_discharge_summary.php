@@ -519,7 +519,7 @@ input[type="date"], textarea { text-transform: none; }
                             </div>
                             <div style="text-align:right; font-size:8pt; color:#475569; font-weight:700; white-space:nowrap;">
                                 <div>PRINTED ON:</div>
-                                <div class="print-datetime-now" style="color:#172033;"><?= date('d-M-Y h:i A') ?></div>
+                                <div class="print-datetime-now" style="color:#172033;"><?= date('d M Y h:i A') ?></div>
                             </div>
                         </div>
                     </div>
@@ -534,9 +534,9 @@ input[type="date"], textarea { text-transform: none; }
                             <div class="fw-bold fs-5 text-dark">NAME:- <?= htmlspecialchars($selected['fullname']) ?></div>
                             <div class="text-success font-monospace fw-bold" style="font-size: 12px;">IPD NO.: <?= htmlspecialchars($selected['ipd_no']) ?> | UHID: <?= htmlspecialchars($selected['uhid']) ?></div>
                             <div class="small text-muted mt-1 print-only" style="font-size:10px;">
-                                <strong>ADMITTED:</strong> <?= date('d-M-Y h:i A', strtotime($selected['admission_date'])) ?><br>
+                                <strong>ADMITTED:</strong> <?= date('d M Y h:i A', strtotime($selected['admission_date'])) ?><br>
                                 <?php if(!empty($selected['discharge_date'])): ?>
-                                    <strong>DISCHARGED:</strong> <?= date('d-M-Y h:i A', strtotime($selected['discharge_date'])) ?><br>
+                                    <strong>DISCHARGED:</strong> <?= date('d M Y h:i A', strtotime($selected['discharge_date'])) ?><br>
                                 <?php endif; ?>
                                 <strong>GENDER / AGE:</strong> <?= htmlspecialchars($selected['gender']) ?> / <?= htmlspecialchars($selected['age']) ?> YRS
                             </div>
@@ -602,7 +602,7 @@ input[type="date"], textarea { text-transform: none; }
                                 <label class="form-label">FOLLOW UP DATE</label>
                                 <?php 
                                     $fu_date = $summary_data['follow_up_date'] ?? ''; 
-                                    $display_date = $fu_date ? date('d-M-Y', strtotime($fu_date)) : '';
+                                    $display_date = $fu_date ? date('d M Y', strtotime($fu_date)) : '';
                                 ?>
                                 <input type="date" name="follow_up_date" id="follow_up_date" class="form-control print-hide" value="<?= htmlspecialchars($fu_date) ?>">
                                 <div class="print-only fw-bold mt-1" id="printFollowUpDate"><?= $display_date ?></div>
@@ -895,7 +895,7 @@ function updatePrintTimestamp() {
     let h = now.getHours();
     const ampm = h >= 12 ? 'PM' : 'AM';
     h = h % 12 || 12;
-    const formatted = String(now.getDate()).padStart(2, '0') + '-' + months[now.getMonth()] + '-' + now.getFullYear()
+    const formatted = String(now.getDate()).padStart(2, '0') + ' ' + months[now.getMonth()] + ' ' + now.getFullYear()
         + ' ' + String(h).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0') + ' ' + ampm;
     document.querySelectorAll('.print-datetime-now').forEach(el => { el.textContent = formatted; });
     if (PDF_SAVE_TITLE) document.title = PDF_SAVE_TITLE;
@@ -1061,7 +1061,7 @@ function syncPrintFollowUp(dateStr) {
     const d = new Date(dateStr + 'T00:00:00');
     if (isNaN(d.getTime())) { out.textContent = dateStr; return; }
     const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-    out.textContent = String(d.getDate()).padStart(2, '0') + '-' + months[d.getMonth()] + '-' + d.getFullYear();
+    out.textContent = String(d.getDate()).padStart(2, '0') + ' ' + months[d.getMonth()] + ' ' + d.getFullYear();
 }
 
 function customFieldId(field, index) {
