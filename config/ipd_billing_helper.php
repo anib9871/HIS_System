@@ -430,6 +430,27 @@ if (!function_exists('his_migrate_legacy_ipd_advances')) {
         $migrated[$key] = true;
 
         try {
+            // Normalize older legacy receipt numbers like IPD-REC-26-27/L4-4 -> IPD-REC-26-27/4 cleanly
+            $legacyFixRows = $pdo->prepare("
+                SELECT payment_id, receipt_no
+                FROM ipd_payments
+                WHERE org_id = ? AND center_id = ? AND receipt_no LIKE 'IPD-REC-%/L%-%'
+            ");
+            $legacyFixRows->execute([$orgId, $centerId]);
+            foreach ($legacyFixRows->fetchAll(PDO::FETCH_ASSOC) ?: [] as $lr) {
+                if (preg_match('/^(IPD-REC-[^\/]+)\/L(\d+)-(\d+)$/', (string)$lr['receipt_no'], $m)) {
+                    $cleanNo = $m[1] . '/' . (int)$m[2];
+                    $dupChk = $pdo->prepare("SELECT COUNT(*) FROM ipd_payments WHERE org_id = ? AND center_id = ? AND receipt_no = ? AND payment_id != ?");
+                    $dupChk->execute([$orgId, $centerId, $cleanNo, (int)$lr['payment_id']]);
+                    if ((int)$dupChk->fetchColumn() === 0) {
+                        $pdo->prepare("UPDATE ipd_payments SET receipt_no = ? WHERE payment_id = ?")
+                            ->execute([$cleanNo, (int)$lr['payment_id']]);
+                        $pdo->prepare("UPDATE opd_payment_transactions SET remarks = ? WHERE org_id = ? AND center_id = ? AND legacy_key LIKE ?")
+                            ->execute(['IPD Advance Receipt ' . $cleanNo, $orgId, $centerId, 'IPD_PAY:' . (int)$lr['payment_id'] . ':%']);
+                    }
+                }
+            }
+
             $modes = $pdo->query("SELECT id, mode_name FROM master_payment_modes WHERE status = 1 ORDER BY id ASC")->fetchAll(PDO::FETCH_ASSOC) ?: [];
             $modeMap = [];
             $defaultModeId = 1;
@@ -471,9 +492,16 @@ if (!function_exists('his_migrate_legacy_ipd_advances')) {
 
                 $admDate = !empty($adm['admission_date']) ? (string)$adm['admission_date'] : date('Y-m-d H:i:s');
                 $fyHyphen = his_ipd_fy_hyphen($admDate);
-                $recNo = !empty($adm['receipt_no'])
-                    ? 'IPD-REC-' . $fyHyphen . '/L' . (int)$adm['receipt_no'] . '-' . $ipdId
-                    : his_next_ipd_receipt_no($pdo, $orgId, $centerId, $admDate);
+                if (!empty($adm['receipt_no'])) {
+                    $candidateRec = 'IPD-REC-' . $fyHyphen . '/' . (int)$adm['receipt_no'];
+                    $dupRecStmt = $pdo->prepare("SELECT COUNT(*) FROM ipd_payments WHERE org_id = ? AND center_id = ? AND receipt_no = ?");
+                    $dupRecStmt->execute([$orgId, $centerId, $candidateRec]);
+                    $recNo = ((int)$dupRecStmt->fetchColumn() === 0)
+                        ? $candidateRec
+                        : his_next_ipd_receipt_no($pdo, $orgId, $centerId, $admDate);
+                } else {
+                    $recNo = his_next_ipd_receipt_no($pdo, $orgId, $centerId, $admDate);
+                }
 
                 $lines = [];
                 $bd = json_decode((string)($adm['payment_breakdown'] ?? ''), true);
