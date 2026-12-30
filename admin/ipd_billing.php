@@ -91,7 +91,7 @@ if (isset($_GET['action']) && $_GET['action'] === 'print_receipt' && isset($_GET
                 </div>
                 <div class="text-end small">
                     <div><strong>RECEIPT NO:</strong> <?= htmlspecialchars($rec['receipt_no']) ?></div>
-                    <div><strong>DATE:</strong> <?= date('d-M-Y h:i A', strtotime($rec['payment_date'])) ?></div>
+                    <div><strong>DATE:</strong> <?= date('d M Y h:i A', strtotime($rec['payment_date'])) ?></div>
                     <?php if (!empty($rec['bill_no'])): ?>
                         <div><strong>BILL NO:</strong> <?= htmlspecialchars($rec['bill_no']) ?></div>
                     <?php endif; ?>
@@ -155,6 +155,47 @@ if (isset($_GET['action']) && $_GET['action'] === 'print_receipt' && isset($_GET
     </body>
     </html>
     <?php
+    exit;
+}
+
+/* ==========================================================
+   AJAX: REFRESH SERVICES, DOCTORS & TARRIFF CATALOG
+   ========================================================== */
+if (isset($_GET['ajax_refresh_services'])) {
+    header('Content-Type: application/json; charset=utf-8');
+    $reqIpdId = (int)($_GET['ipd_id'] ?? 0);
+    try {
+        $roomCatId = 0; $roomId = 0; $catId = 0; $insId = 0;
+        if ($reqIpdId > 0) {
+            $ctxSt = $tenant_pdo->prepare("
+                SELECT a.category_id, a.insurance_id, b.room_id, r.category_id AS room_category_id
+                FROM ipd_admissions a
+                LEFT JOIN master_beds b ON b.id = a.bed_id
+                LEFT JOIN master_rooms r ON r.id = b.room_id
+                WHERE a.ipd_id = ? AND a.org_id = ? AND a.center_id = ?
+                LIMIT 1
+            ");
+            $ctxSt->execute([$reqIpdId, $org_id, $center_id]);
+            if ($ctx = $ctxSt->fetch(PDO::FETCH_ASSOC)) {
+                $roomCatId = (int)($ctx['room_category_id'] ?? 0);
+                $roomId    = (int)($ctx['room_id'] ?? 0);
+                $catId     = (int)($ctx['category_id'] ?? 0);
+                $insId     = (int)($ctx['insurance_id'] ?? 0);
+            }
+        }
+        $catRows = his_fetch_patient_ipd_charges_catalog($tenant_pdo, $org_id, $center_id, $roomCatId, $catId, $insId, $roomId);
+        $manualCatalog = array_values(array_filter($catRows, static fn($ci) => strtoupper((string)($ci['charge_head'] ?? '')) !== 'ROOM'));
+        $docTariffs = his_fetch_patient_doctor_tariffs_map($tenant_pdo, $org_id, $center_id, $catId, $insId);
+        $docsList = $tenant_pdo->query("SELECT id, full_name FROM master_doctors WHERE org_id = $org_id AND status = 1 ORDER BY full_name ASC")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        echo json_encode([
+            'success' => true,
+            'catalog' => $manualCatalog,
+            'doctors' => $docsList,
+            'doctor_tariffs' => $docTariffs,
+        ], JSON_UNESCAPED_UNICODE);
+    } catch (Throwable $e) {
+        echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+    }
     exit;
 }
 
@@ -847,6 +888,10 @@ $patient_insurances = $patient_insurances ?? [];
 
 $charge_heads_map   = his_ipd_charge_heads();
 $ipd_charge_catalog = $ipd_charge_catalog ?? [];
+$manual_charge_catalog = array_values(array_filter(
+    $ipd_charge_catalog,
+    static fn($ci) => strtoupper((string)($ci['charge_head'] ?? '')) !== 'ROOM'
+));
 $doctor_tariffs_map = $doctor_tariffs_map ?? [];
 $auto_bill_preview  = $auto_bill_preview ?? ['items' => []];
 $daily_ledger       = $daily_ledger ?? [];
@@ -981,7 +1026,7 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                             </div>
                             <div style="text-align:right; font-size:8pt; color:#475569; font-weight:700; white-space:nowrap;">
                                 <div>PRINTED ON:</div>
-                                <div class="print-datetime-now" style="color:#111;"><?= date('d-M-Y h:i A') ?></div>
+                                <div class="print-datetime-now" style="color:#111;"><?= date('d M Y h:i A') ?></div>
                             </div>
                         </div>
                     </div>
@@ -1095,7 +1140,7 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                                                 <?php $isVoid = ($p['status'] !== 'ACTIVE'); ?>
                                                 <tr class="<?= $isVoid ? 'table-secondary text-decoration-line-through text-muted' : '' ?>">
                                                     <td class="ps-3 fw-bold font-monospace"><?= htmlspecialchars($p['receipt_no']) ?></td>
-                                                    <td class="keep-case"><?= date('d-M-Y h:i A', strtotime($p['payment_date'])) ?></td>
+                                                    <td class="keep-case"><?= date('d M Y h:i A', strtotime($p['payment_date'])) ?></td>
                                                     <td>
                                                         <?php
                                                             $tBadge = 'bg-info-subtle text-info';
@@ -1130,10 +1175,15 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                     </div>
 
                     <?php if($is_admitted): ?>
-                    <!-- UNIFIED FINAL BILL ADJUSTMENTS (DISCOUNT + CATEGORY-FILTERED INSURANCE — SAVES TOGETHER ON FINAL SAVE / DISCHARGE) -->
+                    <!-- UNIFIED FINAL BILL ADJUSTMENTS (DISCOUNT + ADMISSION INSURANCE AUTO-FETCHED) -->
                     <?php
-                        $currentInsurerVal = trim((string)($bill_meta['tpa_insurer'] ?? ($selected['admission_insurance_name'] ?? '')));
+                        $savedTpaMeta = trim((string)($bill_meta['tpa_insurer'] ?? ''));
+                        $admInsName   = trim((string)($selected['admission_insurance_name'] ?? ''));
+                        $currentInsurerVal = $savedTpaMeta !== '' ? $savedTpaMeta : $admInsName;
                         $patientCatBadge   = trim((string)($selected['patient_category_name'] ?? 'Self-Pay / Cash'));
+                        $insurerDisplayText = $currentInsurerVal !== ''
+                            ? ($patientCatBadge . ' — ' . $currentInsurerVal)
+                            : ($patientCatBadge . ' (Self-Pay / Base)');
                     ?>
                     <div id="billAdjustmentsPanel" class="mb-3 add-charge-section print-hide">
                         <div class="row g-2">
@@ -1168,21 +1218,17 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                                 <div class="card border shadow-none h-100">
                                     <div class="card-header bg-light py-2 px-3 border-bottom d-flex justify-content-between align-items-center">
                                         <h6 class="mb-0 fw-bold text-dark small"><i class="bi bi-shield-check text-info me-2"></i>TPA / INSURER &amp; PRE-AUTH</h6>
-                                        <span class="badge bg-primary-subtle text-primary border" style="font-size:9px;">CAT: <?= htmlspecialchars($patientCatBadge) ?></span>
+                                        <span class="badge bg-primary-subtle text-primary border" style="font-size:9px;">ADMISSION CATEGORY: <?= htmlspecialchars($patientCatBadge) ?></span>
                                     </div>
                                     <div class="card-body p-2">
                                         <div class="row g-2 align-items-end">
                                             <div class="col-5">
-                                                <label class="form-label small fw-bold mb-1">INSURANCE (CATEGORY ONLY)</label>
-                                                <select name="tpa_insurer" id="tpa_insurer" class="form-select compact-input keep-case">
-                                                    <option value="">-- Self-Pay / No Insurance --</option>
-                                                    <?php foreach ($patient_insurances as $pi): ?>
-                                                        <?php $piName = (string)$pi['insurance_name']; ?>
-                                                        <option value="<?= htmlspecialchars($piName, ENT_QUOTES) ?>" <?= strcasecmp($currentInsurerVal, $piName) === 0 ? 'selected' : '' ?>>
-                                                            <?= htmlspecialchars($piName) ?>
-                                                        </option>
-                                                    <?php endforeach; ?>
-                                                </select>
+                                                <label class="form-label small fw-bold mb-1">INSURANCE / CATEGORY</label>
+                                                <input type="hidden" name="tpa_insurer" id="tpa_insurer" value="<?= htmlspecialchars($currentInsurerVal, ENT_QUOTES) ?>">
+                                                <div class="form-control compact-input bg-light fw-bold text-primary d-flex align-items-center text-truncate keep-case" title="<?= htmlspecialchars($insurerDisplayText) ?>">
+                                                    <i class="bi bi-lock-fill me-1 text-secondary" style="font-size:9px;"></i>
+                                                    <span class="text-truncate"><?= htmlspecialchars($insurerDisplayText) ?></span>
+                                                </div>
                                             </div>
                                             <div class="col-4">
                                                 <label class="form-label small fw-bold mb-1">POLICY NO.</label>
@@ -1207,18 +1253,16 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                                 <form method="POST" id="autoGenerateBillForm" class="m-0">
                                     <input type="hidden" name="billing_action" value="auto_generate_bill">
                                     <input type="hidden" name="ipd_id" value="<?= $selected_ipd_id ?>">
-                                    <button type="submit" class="btn btn-sm btn-outline-success py-0 px-2 fw-bold" style="font-size:10px;" title="Auto-calculate Bed Rent by stay days + Doctor Visit Charges from Ward Rounds">
+                                    <button type="submit" class="btn btn-sm btn-outline-success py-0 px-2 fw-bold" style="font-size:10px;" title="Auto-calculate Bed Rent by room category + Doctor Visit Charges from Ward Rounds">
                                         <i class="bi bi-magic me-1"></i> AUTO-GENERATE BILL (BED + DOCTOR VISITS)
                                         <?php if (!empty($auto_bill_preview['items'])): ?>
                                             <span class="badge bg-success ms-1"><?= count($auto_bill_preview['items']) ?></span>
                                         <?php endif; ?>
                                     </button>
                                 </form>
-                                <?php if ($bed_tariff_item && (float)$bed_tariff_item['rate'] > 0): ?>
-                                    <button type="button" class="btn btn-sm btn-outline-primary py-0 px-2 fw-bold" style="font-size:10px;" onclick='autoFillBedRent(<?= json_encode($bed_tariff_item) ?>, <?= (int)$stay_days ?>)'>
-                                        <i class="bi bi-hospital me-1"></i> AUTO-ADD BED RENT (<?= (int)$stay_days ?> DAYS @ ₹<?= number_format((float)$bed_tariff_item['rate'], 2) ?>)
-                                    </button>
-                                <?php endif; ?>
+                                <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-2 fw-bold" id="btnRefreshServices" style="font-size:10px;" onclick="refreshBillingServices(this)" title="Reload newly added services & tariffs from Master">
+                                    <i class="bi bi-arrow-clockwise me-1"></i> REFRESH SERVICES
+                                </button>
                                 <button type="button" class="btn btn-sm btn-outline-dark py-0 px-2 fw-bold" style="font-size:10px;" onclick="addChargeRow()">
                                     <i class="bi bi-plus-lg me-1"></i> ADD ROW
                                 </button>
@@ -1240,19 +1284,24 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                                             </div>
                                             <div class="col-md-4">
                                                 <label class="form-label" style="font-size:9px; font-weight:800;">SERVICE / TARIFF ITEM (AUTO-RATE)</label>
-                                                <select name="row_service_id[]" class="form-select compact-input border-primary fw-semibold row-service" onchange="onChargeRowChange(this)">
-                                                    <option value="">-- CUSTOM / MANUAL ENTRY --</option>
-                                                    <?php foreach ($ipd_charge_catalog as $ci): ?>
-                                                        <option value="<?= (int)$ci['service_id'] ?>"
-                                                                data-head="<?= htmlspecialchars($ci['charge_head'], ENT_QUOTES) ?>"
-                                                                data-name="<?= htmlspecialchars($ci['charge_name'], ENT_QUOTES) ?>"
-                                                                data-unit="<?= htmlspecialchars($ci['unit_label'], ENT_QUOTES) ?>"
-                                                                data-rate="<?= htmlspecialchars((string)$ci['rate'], ENT_QUOTES) ?>"
-                                                                data-source="<?= htmlspecialchars($ci['source'], ENT_QUOTES) ?>">
-                                                            <?= htmlspecialchars($ci['charge_name'] . ($ci['rate'] > 0 ? (' — ₹' . number_format((float)$ci['rate'], 2) . ' / ' . $ci['unit_label']) : '')) ?>
-                                                        </option>
-                                                    <?php endforeach; ?>
-                                                </select>
+                                                <div class="input-group input-group-sm">
+                                                    <select name="row_service_id[]" class="form-select compact-input border-primary fw-semibold row-service" onchange="onChargeRowChange(this)">
+                                                        <option value="">-- CUSTOM / MANUAL ENTRY --</option>
+                                                        <?php foreach ($manual_charge_catalog as $ci): ?>
+                                                            <option value="<?= (int)$ci['service_id'] ?>"
+                                                                    data-head="<?= htmlspecialchars($ci['charge_head'], ENT_QUOTES) ?>"
+                                                                    data-name="<?= htmlspecialchars($ci['charge_name'], ENT_QUOTES) ?>"
+                                                                    data-unit="<?= htmlspecialchars($ci['unit_label'], ENT_QUOTES) ?>"
+                                                                    data-rate="<?= htmlspecialchars((string)$ci['rate'], ENT_QUOTES) ?>"
+                                                                    data-source="<?= htmlspecialchars($ci['source'], ENT_QUOTES) ?>">
+                                                                <?= htmlspecialchars($ci['charge_name'] . ($ci['rate'] > 0 ? (' — ₹' . number_format((float)$ci['rate'], 2) . ' / ' . $ci['unit_label']) : '')) ?>
+                                                            </option>
+                                                        <?php endforeach; ?>
+                                                    </select>
+                                                    <button type="button" class="btn btn-outline-secondary compact-input px-2" onclick="refreshBillingServices(this)" title="Refresh Services List">
+                                                        <i class="bi bi-arrow-clockwise"></i>
+                                                    </button>
+                                                </div>
                                             </div>
                                             <div class="col-md-3">
                                                 <label class="form-label" style="font-size:9px; font-weight:800;">DOCTOR (FOR VISIT RATE)</label>
@@ -1265,7 +1314,7 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                                                     <?php endforeach; ?>
                                                 </select>
                                             </div>
-                                            <div class="col-md-3">
+                                            <div class="col-md-3 row-head-wrap">
                                                 <label class="form-label" style="font-size:9px; font-weight:800;">CHARGE HEAD</label>
                                                 <select name="row_charge_head[]" class="form-select compact-input row-head">
                                                     <?php foreach ($charge_heads_map as $hk => $hl): ?>
@@ -1275,22 +1324,27 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                                             </div>
                                         </div>
                                         <div class="row g-2 align-items-end">
-                                            <div class="col-md-5">
+                                            <!-- Non-editable display for locked Master service & rate (shown when Master item selected) -->
+                                            <div class="col-md-9 d-none row-master-display">
                                                 <label class="form-label" style="font-size:9px; font-weight:800;">
-                                                    PARTICULARS * <span class="badge bg-secondary-subtle text-dark border ms-1 d-none row-lock-badge" style="font-size:8px;"><i class="bi bi-lock-fill"></i> MASTER LOCKED</span>
+                                                    SELECTED MASTER SERVICE &amp; RATE <span class="badge bg-secondary-subtle text-dark border ms-1" style="font-size:8px;"><i class="bi bi-lock-fill"></i> NON-EDITABLE</span>
                                                 </label>
-                                                <input type="text" name="row_particulars[]" class="form-control compact-input keep-case row-particulars" placeholder="e.g. Private ward room rent / Nursing Care / Visit Charges" required>
-                                                <small class="text-primary fw-bold d-none row-rate-hint" style="font-size:10px;"></small>
+                                                <div class="form-control compact-input bg-light d-flex justify-content-between align-items-center fw-bold text-dark keep-case row-master-summary"></div>
+                                            </div>
+                                            <!-- Editable fields ONLY for Custom / Manual / Unpriced entries -->
+                                            <div class="col-md-5 row-manual-part-wrap">
+                                                <label class="form-label" style="font-size:9px; font-weight:800;">PARTICULARS *</label>
+                                                <input type="text" name="row_particulars[]" class="form-control compact-input keep-case row-particulars" placeholder="e.g. Special dressing / Custom consumables" required>
                                             </div>
                                             <div class="col-md-2">
                                                 <label class="form-label" style="font-size:9px; font-weight:800;">QTY / VISITS *</label>
                                                 <input type="number" name="row_quantity[]" class="form-control compact-input row-qty" value="1" min="1" required>
                                             </div>
-                                            <div class="col-md-2">
+                                            <div class="col-md-2 row-manual-unit-wrap">
                                                 <label class="form-label" style="font-size:9px; font-weight:800;">UNIT</label>
-                                                <input type="text" name="row_unit_label[]" class="form-control compact-input keep-case row-unit" value="days" placeholder="days / visit">
+                                                <input type="text" name="row_unit_label[]" class="form-control compact-input keep-case row-unit" value="unit" placeholder="days / visit">
                                             </div>
-                                            <div class="col-md-2">
+                                            <div class="col-md-2 row-manual-rate-wrap">
                                                 <label class="form-label" style="font-size:9px; font-weight:800;">RATE (₹) *</label>
                                                 <input type="number" name="row_rate[]" class="form-control compact-input fw-bold row-rate" value="0" min="0" step="0.01" required>
                                             </div>
@@ -1300,6 +1354,7 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                                                 </button>
                                             </div>
                                         </div>
+                                        <small class="text-primary fw-bold d-none row-rate-hint mt-1 d-block" style="font-size:10px;"></small>
                                     </div>
                                 </div>
                                 <div class="d-flex justify-content-between align-items-center pt-2 border-top mt-2">
@@ -1339,7 +1394,7 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                                         <?php foreach ($daily_ledger as $dl): ?>
                                             <tr>
                                                 <td class="ps-3 fw-bold text-primary">Day <?= (int)$dl['day_no'] ?></td>
-                                                <td class="fw-semibold"><?= date('d-M-Y', strtotime($dl['date'])) ?></td>
+                                                <td class="fw-semibold"><?= date('d M Y', strtotime($dl['date'])) ?></td>
                                                 <td class="keep-case" style="max-width:260px;">
                                                     <?= !empty($dl['charge_items']) ? htmlspecialchars(implode(', ', $dl['charge_items'])) : '<span class="text-muted">-</span>' ?>
                                                     <?php if (!empty($dl['receipts'])): ?>
@@ -1426,7 +1481,7 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                                             ?>
                                             <tr>
                                                 <?php if ($showSerial): ?><td class="ps-2 text-secondary align-middle"><?= $idx + 1 ?></td><?php endif; ?>
-                                                <?php if ($showDate): ?><td class="fw-semibold text-secondary align-middle"><?= date('d-M-Y', strtotime($item['service_date'])) ?></td><?php endif; ?>
+                                                <?php if ($showDate): ?><td class="fw-semibold text-secondary align-middle"><?= date('d M Y', strtotime($item['service_date'])) ?></td><?php endif; ?>
                                                 <td class="fw-semibold text-dark align-middle keep-case">
                                                     <?= htmlspecialchars($partLabel) ?>
                                                     <?php if (!empty($item['charge_head']) && $item['charge_head'] !== 'MANUAL'): ?>
@@ -1566,9 +1621,9 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                     <div class="col-md-6">
                         <label class="form-label small fw-bold mb-1">TRANSACTION TYPE</label>
                         <select name="transaction_type" id="pay_tx_type" class="form-select compact-input" onchange="onPayTxTypeChange()">
-                            <option value="ADVANCE" <?= $focus_advance ? 'selected' : '' ?>>ADVANCE</option>
-                            <option value="FINAL_SETTLEMENT" <?= (!$focus_advance && $balance_due > 0) ? 'selected' : '' ?>>FINAL SETTLEMENT</option>
-                            <option value="REFUND" <?= (!$focus_advance && $refundable_amount > 0) ? 'selected' : '' ?>>REFUND</option>
+                            <option value="ADVANCE" selected>ADVANCE</option>
+                            <option value="FINAL_SETTLEMENT">FINAL SETTLEMENT</option>
+                            <option value="REFUND">REFUND</option>
                         </select>
                     </div>
                     <div class="col-md-6">
@@ -1648,12 +1703,19 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                 <div id="editMasterLockBanner" class="alert alert-info py-1 px-2 small fw-bold mb-2 d-none">
                     <i class="bi bi-lock-fill me-1"></i> MASTER TARIFF ITEM: RATE &amp; PARTICULARS ARE LOCKED (EDIT DATE / QTY ONLY).
                 </div>
+                <div id="editLockedSummaryCard" class="border rounded bg-light p-2 mb-2 d-none">
+                    <div class="small text-muted fw-bold" style="font-size:10px;">PARTICULARS &amp; MASTER RATE</div>
+                    <div class="d-flex justify-content-between align-items-center fw-bold text-dark small mt-1">
+                        <span id="editLockedPartText"></span>
+                        <span class="text-primary" id="editLockedRateText"></span>
+                    </div>
+                </div>
                 <div class="row g-2">
                     <div class="col-md-5">
                         <label class="form-label small fw-bold text-secondary mb-1">DATE *</label>
                         <input type="date" name="service_date" id="edit_service_date" class="form-control compact-input fw-bold" required>
                     </div>
-                    <div class="col-md-7">
+                    <div class="col-md-7" id="edit_charge_head_wrap">
                         <label class="form-label small fw-bold text-secondary mb-1">CHARGE HEAD *</label>
                         <select name="charge_head" id="edit_charge_head" class="form-select compact-input">
                             <?php foreach ($charge_heads_map as $hk => $hl): ?>
@@ -1661,7 +1723,7 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                             <?php endforeach; ?>
                         </select>
                     </div>
-                    <div class="col-12">
+                    <div class="col-12" id="edit_particulars_wrap">
                         <label class="form-label small fw-bold text-secondary mb-1">PARTICULARS *</label>
                         <input type="text" name="particulars" id="edit_particulars" class="form-control compact-input keep-case fw-semibold" required>
                     </div>
@@ -1669,11 +1731,11 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
                         <label class="form-label small fw-bold text-secondary mb-1">QTY *</label>
                         <input type="number" name="quantity" id="edit_qty" min="1" class="form-control compact-input fw-bold" required oninput="updateEditAmountPreview()">
                     </div>
-                    <div class="col-md-4">
+                    <div class="col-md-4" id="edit_unit_wrap">
                         <label class="form-label small fw-bold text-secondary mb-1">UNIT</label>
                         <input type="text" name="unit_label" id="edit_unit" class="form-control compact-input keep-case">
                     </div>
-                    <div class="col-md-4">
+                    <div class="col-md-4" id="edit_rate_wrap">
                         <label class="form-label small fw-bold text-secondary mb-1">RATE (₹) *</label>
                         <input type="number" name="rate" id="edit_rate" step="0.01" min="0" class="form-control compact-input fw-bold" required oninput="updateEditAmountPreview()">
                     </div>
@@ -1696,9 +1758,11 @@ input[type="number"], input[type="date"], .keep-case { text-transform: none !imp
 
 <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
 <script>
-const IPD_DOCTOR_TARIFFS = <?= json_encode($doctor_tariffs_map, JSON_UNESCAPED_UNICODE) ?>;
+let IPD_DOCTOR_TARIFFS = <?= json_encode($doctor_tariffs_map, JSON_UNESCAPED_UNICODE) ?>;
 const IPD_STAY_DAYS_NUM = <?= (int)$stay_days ?>;
 const IPD_FOCUS_ADVANCE = <?= $focus_advance ? 'true' : 'false' ?>;
+const IPD_SELECTED_ID = <?= (int)$selected_ipd_id ?>;
+const IPD_CHARGE_HEADS_MAP = <?= json_encode($charge_heads_map, JSON_UNESCAPED_UNICODE) ?>;
 
 <?php if (isset($_SESSION['swal_success'])): ?>
     Swal.fire({
@@ -1722,26 +1786,36 @@ const IPD_FOCUS_ADVANCE = <?= $focus_advance ? 'true' : 'false' ?>;
 <?php endif; ?>
 
 function openPaymentModal() {
+    const txSel = document.getElementById('pay_tx_type');
+    if (txSel) txSel.value = 'ADVANCE';
     if (typeof bootstrap !== 'undefined') {
         bootstrap.Modal.getOrCreateInstance(document.getElementById('ipdPaymentModal')).show();
     }
 }
 
-function setRowMasterLock(rowEl, isLocked) {
+function escapeBillHtml(val) {
+    const d = document.createElement('div');
+    d.textContent = val ?? '';
+    return d.innerHTML;
+}
+
+function setRowMasterLock(rowEl, isLocked, summaryLabel = '', summaryRateText = '') {
     if (!rowEl) return;
-    const partEl = rowEl.querySelector('.row-particulars');
-    const rateEl = rowEl.querySelector('.row-rate');
-    const badge  = rowEl.querySelector('.row-lock-badge');
-    if (partEl) {
-        partEl.readOnly = !!isLocked;
-        partEl.classList.toggle('bg-light', !!isLocked);
-    }
-    if (rateEl) {
-        rateEl.readOnly = !!isLocked;
-        rateEl.classList.toggle('bg-light', !!isLocked);
-    }
-    if (badge) {
-        badge.classList.toggle('d-none', !isLocked);
+    const headWrap  = rowEl.querySelector('.row-head-wrap');
+    const masterBox = rowEl.querySelector('.row-master-display');
+    const summaryEl = rowEl.querySelector('.row-master-summary');
+    const manPart   = rowEl.querySelector('.row-manual-part-wrap');
+    const manUnit   = rowEl.querySelector('.row-manual-unit-wrap');
+    const manRate   = rowEl.querySelector('.row-manual-rate-wrap');
+
+    if (headWrap)  headWrap.classList.toggle('d-none', !!isLocked);
+    if (masterBox) masterBox.classList.toggle('d-none', !isLocked);
+    if (manPart)   manPart.classList.toggle('d-none', !!isLocked);
+    if (manUnit)   manUnit.classList.toggle('d-none', !!isLocked);
+    if (manRate)   manRate.classList.toggle('d-none', !!isLocked);
+
+    if (isLocked && summaryEl) {
+        summaryEl.innerHTML = '<span>' + escapeBillHtml(summaryLabel) + '</span><span class="text-primary ms-2">' + escapeBillHtml(summaryRateText) + '</span>';
     }
 }
 
@@ -1775,13 +1849,16 @@ function onChargeRowChange(el) {
     if (docMatch && Number(docMatch.rate || 0) > 0) {
         if (headSel) headSel.value = 'DOCTOR';
         const cleanDoc = docOptText.replace(/^dr\.?\s*/i, '').trim();
-        if (partEl) partEl.value = String(docMatch.charge_name || srvOpt.getAttribute('data-name') || 'VISIT CHARGES').toUpperCase() + (cleanDoc ? (' (DR. ' + cleanDoc.toUpperCase() + ')') : '');
-        if (unitEl) unitEl.value = docMatch.unit_label || 'visit';
-        if (rateEl) rateEl.value = Number(docMatch.rate).toFixed(2);
-        setRowMasterLock(rowEl, true);
+        const label = String(docMatch.charge_name || srvOpt.getAttribute('data-name') || 'VISIT CHARGES').toUpperCase() + (cleanDoc ? (' (DR. ' + cleanDoc.toUpperCase() + ')') : '');
+        const unit = docMatch.unit_label || 'visit';
+        const rate = Number(docMatch.rate);
+        if (partEl) partEl.value = label;
+        if (unitEl) unitEl.value = unit;
+        if (rateEl) rateEl.value = rate.toFixed(2);
+        setRowMasterLock(rowEl, true, label, '₹' + rate.toFixed(2) + ' / ' + unit);
         if (hint) {
-            hint.className = 'text-primary fw-bold row-rate-hint';
-            hint.textContent = 'Locked from Doctor Tariff Master (₹' + Number(docMatch.rate).toFixed(2) + ' / visit)';
+            hint.className = 'text-primary fw-bold row-rate-hint mt-1 d-block';
+            hint.textContent = 'Fetched from Doctor Tariff Master (₹' + rate.toFixed(2) + ' / ' + unit + ')';
             hint.classList.remove('d-none');
         }
         return;
@@ -1798,28 +1875,92 @@ function onChargeRowChange(el) {
     if (partEl) partEl.value = name;
     if (unitEl) unitEl.value = unit;
     if (rateEl) rateEl.value = rate.toFixed(2);
-    if (qtyEl && head === 'ROOM') qtyEl.value = String(Math.max(1, IPD_STAY_DAYS_NUM || 1));
 
     if (rate > 0) {
-        setRowMasterLock(rowEl, true);
+        setRowMasterLock(rowEl, true, name.toUpperCase(), '₹' + rate.toFixed(2) + ' / ' + unit);
         if (hint) {
-            hint.className = 'text-primary fw-bold row-rate-hint';
-            hint.textContent = 'Locked from ' + src + ' (₹' + rate.toFixed(2) + ' / ' + unit + ')';
+            hint.className = 'text-primary fw-bold row-rate-hint mt-1 d-block';
+            hint.textContent = 'Fetched from ' + src + ' (₹' + rate.toFixed(2) + ' / ' + unit + ')';
             hint.classList.remove('d-none');
         }
     } else {
         setRowMasterLock(rowEl, false);
         if (hint) {
-            hint.className = 'text-muted fw-bold row-rate-hint';
-            hint.textContent = 'No tariff rate configured — enter rate manually or set in IPD / Doctor Tariffs.';
+            hint.className = 'text-muted fw-bold row-rate-hint mt-1 d-block';
+            hint.textContent = 'No tariff rate configured — enter rate manually or configure in IPD / Doctor Tariffs.';
             hint.classList.remove('d-none');
         }
     }
 }
 
+function refreshBillingServices(triggerBtn = null) {
+    if (!IPD_SELECTED_ID) return;
+    const icon = triggerBtn ? triggerBtn.querySelector('i') : null;
+    if (icon) icon.classList.add('spin-anim');
+
+    fetch('ipd_billing.php?ajax_refresh_services=1&ipd_id=' + encodeURIComponent(IPD_SELECTED_ID), { cache: 'no-store' })
+        .then(r => r.json())
+        .then(data => {
+            if (!data || !data.success) {
+                throw new Error(data?.error || 'Could not refresh services');
+            }
+            IPD_DOCTOR_TARIFFS = data.doctor_tariffs || {};
+            const catalog = data.catalog || [];
+            const docs = data.doctors || [];
+
+            document.querySelectorAll('#chargeRowsContainer .charge-entry-row').forEach(rowEl => {
+                const srvSel = rowEl.querySelector('.row-service');
+                const docSel = rowEl.querySelector('.row-doctor');
+                if (srvSel) {
+                    const prevSrv = srvSel.value;
+                    let html = '<option value="">-- CUSTOM / MANUAL ENTRY --</option>';
+                    catalog.forEach(ci => {
+                        const rateNum = Number(ci.rate || 0);
+                        const label = ci.charge_name + (rateNum > 0 ? (' — ₹' + rateNum.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' / ' + ci.unit_label) : '');
+                        html += `<option value="${parseInt(ci.service_id, 10)}" data-head="${escapeBillHtml(ci.charge_head)}" data-name="${escapeBillHtml(ci.charge_name)}" data-unit="${escapeBillHtml(ci.unit_label)}" data-rate="${rateNum}" data-source="${escapeBillHtml(ci.source)}">${escapeBillHtml(label)}</option>`;
+                    });
+                    srvSel.innerHTML = html;
+                    if (prevSrv) srvSel.value = prevSrv;
+                }
+                if (docSel) {
+                    const prevDoc = docSel.value;
+                    let dHtml = '<option value="">-- Select Doctor (if Visit) --</option>';
+                    docs.forEach(d => {
+                        dHtml += `<option value="${parseInt(d.id, 10)}">${escapeBillHtml(d.full_name)}</option>`;
+                    });
+                    docSel.innerHTML = dHtml;
+                    if (prevDoc) docSel.value = prevDoc;
+                }
+                if (srvSel && srvSel.value) {
+                    onChargeRowChange(srvSel);
+                }
+            });
+
+            if (typeof Swal !== 'undefined') {
+                Swal.fire({
+                    icon: 'success',
+                    title: 'Services Refreshed',
+                    text: catalog.length + ' service(s) loaded from Master.',
+                    timer: 1800,
+                    showConfirmButton: false,
+                    toast: true,
+                    position: 'top-end'
+                });
+            }
+        })
+        .catch(err => {
+            if (typeof Swal !== 'undefined') {
+                Swal.fire({ icon: 'error', title: 'Refresh Failed', text: err.message || 'Network error' });
+            }
+        })
+        .finally(() => {
+            if (icon) icon.classList.remove('spin-anim');
+        });
+}
+
 function updateRowRemoveButtons() {
     const rows = document.querySelectorAll('#chargeRowsContainer .charge-entry-row');
-    rows.forEach((r, idx) => {
+    rows.forEach((r) => {
         const btn = r.querySelector('.row-remove-btn');
         if (btn) btn.classList.toggle('d-none', rows.length <= 1);
     });
@@ -1842,7 +1983,7 @@ function addChargeRow() {
     if (headSel) headSel.value = 'MANUAL';
     if (partEl) partEl.value = '';
     if (qtyEl) qtyEl.value = '1';
-    if (unitEl) unitEl.value = 'days';
+    if (unitEl) unitEl.value = 'unit';
     if (rateEl) rateEl.value = '0';
     if (hint) hint.classList.add('d-none');
     setRowMasterLock(clone, false);
@@ -1858,20 +1999,6 @@ function removeChargeRow(btn) {
     updateRowRemoveButtons();
 }
 
-function autoFillBedRent(item, stayDays) {
-    if (!item || !(Number(item.rate || 0) > 0)) return;
-    const firstRow = document.querySelector('#chargeRowsContainer .charge-entry-row');
-    const addForm  = document.getElementById('addChargeForm');
-    if (!firstRow || !addForm) return;
-    const srvSel  = firstRow.querySelector('.row-service');
-    const qtyEl   = firstRow.querySelector('.row-qty');
-    if (srvSel && item.service_id) srvSel.value = String(item.service_id);
-    onChargeRowChange(srvSel);
-    if (qtyEl) qtyEl.value = String(Math.max(1, Number(stayDays || 1)));
-    syncBillMetaToForm(addForm);
-    addForm.submit();
-}
-
 function openEditChargeModal(data) {
     if (!data) return;
     document.getElementById('edit_charge_id').value = data.id || 0;
@@ -1879,23 +2006,32 @@ function openEditChargeModal(data) {
     document.getElementById('edit_charge_head').value = data.charge_head || 'MANUAL';
     const partEl = document.getElementById('edit_particulars');
     const rateEl = document.getElementById('edit_rate');
-    const headEl = document.getElementById('edit_charge_head');
+    const unitEl = document.getElementById('edit_unit');
     const lockBanner = document.getElementById('editMasterLockBanner');
+    const lockCard   = document.getElementById('editLockedSummaryCard');
+    const headWrap   = document.getElementById('edit_charge_head_wrap');
+    const partWrap   = document.getElementById('edit_particulars_wrap');
+    const unitWrap   = document.getElementById('edit_unit_wrap');
+    const rateWrap   = document.getElementById('edit_rate_wrap');
+
     partEl.value = data.particulars || '';
     document.getElementById('edit_qty').value = Math.max(1, parseInt(data.quantity || 1, 10) || 1);
-    document.getElementById('edit_unit').value = data.unit_label || 'unit';
+    unitEl.value = data.unit_label || 'unit';
     rateEl.value = Number(data.rate || 0).toFixed(2);
 
     const isLocked = !!data.locked;
-    partEl.readOnly = isLocked;
-    rateEl.readOnly = isLocked;
-    partEl.classList.toggle('bg-light', isLocked);
-    rateEl.classList.toggle('bg-light', isLocked);
-    if (headEl) {
-        headEl.style.pointerEvents = isLocked ? 'none' : '';
-        headEl.classList.toggle('bg-light', isLocked);
-    }
+    if (headWrap) headWrap.classList.toggle('d-none', isLocked);
+    if (partWrap) partWrap.classList.toggle('d-none', isLocked);
+    if (unitWrap) unitWrap.classList.toggle('d-none', isLocked);
+    if (rateWrap) rateWrap.classList.toggle('d-none', isLocked);
     if (lockBanner) lockBanner.classList.toggle('d-none', !isLocked);
+    if (lockCard) {
+        lockCard.classList.toggle('d-none', !isLocked);
+        if (isLocked) {
+            document.getElementById('editLockedPartText').textContent = data.particulars || '';
+            document.getElementById('editLockedRateText').textContent = '₹' + Number(data.rate || 0).toFixed(2) + ' / ' + (data.unit_label || 'unit');
+        }
+    }
 
     updateEditAmountPreview();
     if (typeof bootstrap !== 'undefined') {
@@ -2144,7 +2280,7 @@ function updateBillPrintTimestamp() {
     let h = now.getHours();
     const ampm = h >= 12 ? 'PM' : 'AM';
     h = h % 12 || 12;
-    const formatted = String(now.getDate()).padStart(2, '0') + '-' + months[now.getMonth()] + '-' + now.getFullYear()
+    const formatted = String(now.getDate()).padStart(2, '0') + ' ' + months[now.getMonth()] + ' ' + now.getFullYear()
         + ' ' + String(h).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0') + ' ' + ampm;
     document.querySelectorAll('.print-datetime-now').forEach(el => { el.textContent = formatted; });
     if (PDF_BILL_TITLE) document.title = PDF_BILL_TITLE;
