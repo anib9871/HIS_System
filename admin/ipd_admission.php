@@ -185,12 +185,12 @@ if (isset($_GET['action']) && $_GET['action'] === 'print' && isset($_GET['ipd_id
             <div class="header">
                 <h3><?= htmlspecialchars($hospital_name) ?></h3>
                 <div class="mt-1 fw-bold text-secondary">IPD ADMISSION RECORD & ADVANCE RECEIPT</div>
-                <div style="font-size:10px; color:#555; margin-top:4px;">PRINTED ON: <span id="admPrintTime"><?= date('d-M-Y h:i A') ?></span></div>
+                <div style="font-size:10px; color:#555; margin-top:4px;">PRINTED ON: <span id="admPrintTime"><?= date('d M Y h:i A') ?></span></div>
             </div>
             <table class="info-table">
                 <tr>
                     <td class="lbl">IPD NO:</td><td class="fw-bold fs-6"><?= htmlspecialchars($adm['ipd_no']) ?></td>
-                    <td class="lbl">ADMISSION DATE:</td><td class="fw-bold text-danger"><?= date('d-M-Y h:i A', strtotime($adm['admission_date'])) ?></td>
+                    <td class="lbl">ADMISSION DATE:</td><td class="fw-bold text-danger"><?= date('d M Y h:i A', strtotime($adm['admission_date'])) ?></td>
                 </tr>
                 <tr>
                     <td class="lbl">PATIENT NAME:</td><td class="fw-bold fs-6"><?= htmlspecialchars($adm['fullname']) ?></td>
@@ -250,7 +250,7 @@ if (isset($_GET['action']) && $_GET['action'] === 'print' && isset($_GET['ipd_id
                     <?php foreach ($adm_payments as $pr): ?>
                     <tr>
                         <td class="fw-bold"><?= htmlspecialchars($pr['receipt_no']) ?></td>
-                        <td><?= date('d-M-Y h:i A', strtotime($pr['payment_date'])) ?></td>
+                        <td><?= date('d M Y h:i A', strtotime($pr['payment_date'])) ?></td>
                         <td><?= htmlspecialchars(his_ipd_tx_type_label((string)$pr['transaction_type'])) ?></td>
                         <td><?= htmlspecialchars($pr['mode_summary']) ?></td>
                         <td class="text-end fw-bold"><?= $pr['transaction_type'] === 'REFUND' ? '-' : '' ?>Rs. <?= number_format((float)$pr['total_amount'], 2) ?></td>
@@ -272,7 +272,7 @@ if (isset($_GET['action']) && $_GET['action'] === 'print' && isset($_GET['ipd_id
                 let h = now.getHours();
                 const ampm = h >= 12 ? 'PM' : 'AM';
                 h = h % 12 || 12;
-                const ts = String(now.getDate()).padStart(2, '0') + '-' + months[now.getMonth()] + '-' + now.getFullYear()
+                const ts = String(now.getDate()).padStart(2, '0') + ' ' + months[now.getMonth()] + ' ' + now.getFullYear()
                     + ' ' + String(h).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0') + ' ' + ampm;
                 const el = document.getElementById('admPrintTime');
                 if (el) el.textContent = ts;
