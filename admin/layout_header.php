@@ -69,7 +69,8 @@ $general_master_pages = [
     'master_insurance_categories.php', 
     'master_doctor_services.php',
     'master_doctor_tariff.php',
-    'master_ipd_tariff.php'
+    'master_ipd_tariff.php',
+    'master_ipd_units.php'
 ];
 
 // Prescription Masters Check
@@ -165,7 +166,7 @@ $master_keys = array_merge([
     'masters_centers', 'masters_users', 'masters_roles', 'masters_patients', 'masters_doctors', 'masters_departments', // ADDED 'masters_patients'
     'masters_qualifications', 'masters_specializations', 'masters_days',
     'masters_payment_modes', 'masters_insurance_categories', 'masters_doctor_services',
-    'masters_doctor_tariff', 'masters_ipd_tariff'
+    'masters_doctor_tariff', 'masters_ipd_tariff', 'masters_ipd_units'
 ], $rx_keys, $fac_keys);
 
 $opd_keys = ['opd_appt', 'opd_reg', 'opd_queue', 'opd_doctor', 'opd_visit_list', 'opd_collection'];
@@ -799,6 +800,14 @@ $radiology_keys = ['radiology'];
                     <li>
                         <a href="master_ipd_tariff.php" class="<?= ($current_page == 'master_ipd_tariff.php') ? 'active-child' : '' ?>">
                             <i class="bi bi-hospital-fill"></i> IPD Charge &amp; Tariff Master
+                        </a>
+                    </li>
+                    <?php endif; ?>
+
+                    <?php if (has_any_access(['masters_ipd_units', 'masters_ipd_tariff', 'ipd_bill'], $is_full_admin, $user_menus)): ?>
+                    <li>
+                        <a href="master_ipd_units.php" class="<?= ($current_page == 'master_ipd_units.php') ? 'active-child' : '' ?>">
+                            <i class="bi bi-rulers"></i> IPD Unit Master
                         </a>
                     </li>
                     <?php endif; ?>
