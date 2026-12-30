@@ -130,7 +130,7 @@ if (isset($_GET['ajax']) && $_GET['ajax'] === 'patient_lookup') {
 
 // AUTO-SYNC: OPD VISITS TO QUEUE TRACKING
 
-// (Naya parcha banne par apne aap queue list me add ho jayega)
+// (New OPD visits are automatically added to the queue list)
 
 // ==============================================================
 
@@ -2128,7 +2128,7 @@ body.opd-registration-open #pills-tab { display:none !important; }
             </section>
             <section class="appointment-summary-section">
                 <h6>Appointment Summary</h6>
-                <div class="appointment-summary-line"><span>Selected Date</span><strong><?= htmlspecialchars(strtoupper(date('d/M/Y', strtotime($date_filter)))) ?></strong></div>
+                <div class="appointment-summary-line"><span>Selected Date</span><strong><?= htmlspecialchars(date('d M Y', strtotime($date_filter))) ?></strong></div>
                 <div class="appointment-summary-line"><span>Total Appointments</span><strong id="sideTotalAppointments"><?= count($appointments) ?></strong></div>
                 <?php if (!empty($apptDepartmentCounts)): foreach ($apptDepartmentCounts as $deptSummaryName => $deptSummaryCount): ?>
                     <div class="appointment-summary-line side-department-summary" data-department-summary="<?= htmlspecialchars($deptSummaryName, ENT_QUOTES) ?>"><span><?= htmlspecialchars($deptSummaryName) ?></span><strong><?= (int)$deptSummaryCount ?></strong></div>
