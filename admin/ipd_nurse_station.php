@@ -383,7 +383,7 @@ input[type="datetime-local"], input[type="text"] { text-transform: none; }
                                 </div>
                                 <div class="col-6 col-lg-3">
                                     <div class="text-muted" style="font-size:9px;">ADMISSION DATE</div>
-                                    <div class="fw-bold small"><?= !empty($selected['admission_date']) ? htmlspecialchars(date('d-M-Y h:i A', strtotime($selected['admission_date']))) : 'N/A' ?></div>
+                                    <div class="fw-bold small"><?= !empty($selected['admission_date']) ? htmlspecialchars(date('d M Y h:i A', strtotime($selected['admission_date']))) : 'N/A' ?></div>
                                 </div>
                                 <div class="col-6 col-lg-3">
                                     <div class="text-muted" style="font-size:9px;">DEPARTMENT</div>
@@ -434,7 +434,7 @@ input[type="datetime-local"], input[type="text"] { text-transform: none; }
                             <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
                                 <h6 class="fw-bold text-dark small mb-0"><i class="bi bi-clipboard2-pulse-fill text-warning me-2"></i>LATEST DOCTOR CLINICAL UPDATE</h6>
                                 <div class="d-flex align-items-center gap-2">
-                                    <span class="badge bg-warning-subtle text-dark"><?= htmlspecialchars(date('d-M-Y h:i A', strtotime($latest_doctor_round['round_date']))) ?></span>
+                                    <span class="badge bg-warning-subtle text-dark"><?= htmlspecialchars(date('d M Y h:i A', strtotime($latest_doctor_round['round_date']))) ?></span>
                                     <button type="button" class="btn btn-sm btn-outline-primary py-1 px-2" style="font-size:10px;" onclick="openDoctorUpdateEditor('clinical')"><i class="bi bi-pencil-square me-1"></i>EDIT DOCTOR UPDATE</button>
                                 </div>
                             </div>
@@ -541,7 +541,7 @@ input[type="datetime-local"], input[type="text"] { text-transform: none; }
                                                 <tr><td colspan="3" class="text-center text-muted py-3 fw-bold">NO RECORDS FOUND.</td></tr>
                                             <?php else: foreach($medication_logs as $log): ?>
                                                 <tr>
-                                                    <td class="text-nowrap fw-bold text-success ps-3"><?= date('d-m-Y H:i', strtotime($log['given_time'])) ?></td>
+                                                    <td class="text-nowrap fw-bold text-success ps-3"><?= date('d M Y h:i A', strtotime($log['given_time'])) ?></td>
                                                     <td class="fw-bold text-dark"><?= htmlspecialchars($log['medicine_name']) ?></td>
                                                     <td class="text-secondary fw-semibold"><?= htmlspecialchars($log['dose_given']) ?></td>
                                                 </tr>
@@ -560,7 +560,7 @@ input[type="datetime-local"], input[type="text"] { text-transform: none; }
                                         <div class="text-center text-muted small py-3 fw-bold">NO VITALS RECORDED YET.</div>
                                     <?php else: foreach($nursing_vitals as $nv): ?>
                                         <div class="border rounded p-2 mb-2 bg-light">
-                                            <div class="fw-bold text-primary mb-2" style="font-size: 11px;"><i class="bi bi-clock me-1"></i> <?= date('d-m-Y h:i A', strtotime($nv['recorded_time'])) ?></div>
+                                            <div class="fw-bold text-primary mb-2" style="font-size: 11px;"><i class="bi bi-clock me-1"></i> <?= date('d M Y h:i A', strtotime($nv['recorded_time'])) ?></div>
                                             <div class="d-flex flex-wrap gap-1">
                                                 <?php 
                                                 $vDecoded = json_decode($nv['vitals_json'], true); 
