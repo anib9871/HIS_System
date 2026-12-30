@@ -213,7 +213,7 @@ require_once __DIR__ . '/layout_header.php';
   <table class="rad-table">
     <tr><th>Patient</th><td><?=rad_h($printReport['fullname'])?></td><th>UHID</th><td><?=rad_h($printReport['uhid'])?></td></tr>
     <tr><th>Age / Gender</th><td><?=rad_h($printReport['age'])?> / <?=rad_h($printReport['gender'])?></td><th>Study</th><td><?=rad_h($printReport['investigation_name'])?> (<?=rad_h($printReport['modality'])?>)</td></tr>
-    <tr><th>Source</th><td><?=rad_h($printReport['source_type'])?></td><th>Date</th><td><?=rad_h($printReport['reported_at'])?></td></tr>
+    <tr><th>Source</th><td><?=rad_h($printReport['source_type'])?></td><th>Date</th><td><?=!empty($printReport['reported_at']) ? rad_h(date('d M Y h:i A', strtotime((string)$printReport['reported_at']))) : '-'?></td></tr>
   </table>
   <h3>Clinical History</h3><p><?=nl2br(rad_h($printReport['clinical_history']))?></p>
   <h3>Technique</h3><p><?=nl2br(rad_h($printReport['technique']))?></p>
@@ -292,7 +292,7 @@ require_once __DIR__ . '/layout_header.php';
    <div style="overflow-x:auto"><table class="rad-table"><thead><tr><th>Request</th><th>Patient</th><th>Test</th><th>Source</th><th>Priority</th><th>Status</th><th>Billing</th><th>Actions</th></tr></thead><tbody>
    <?php foreach($requests as $r): ?>
     <tr>
-     <td><b><?=rad_h($r['request_no'])?></b><div class="rad-small"><?=rad_h($r['requested_at'])?></div></td>
+     <td><b><?=rad_h($r['request_no'])?></b><div class="rad-small"><?=!empty($r['requested_at']) ? rad_h(date('d M Y h:i A', strtotime((string)$r['requested_at']))) : '-'?></div></td>
      <td><?=rad_h($r['fullname'])?><div class="rad-small"><?=rad_h($r['uhid'])?></div></td>
      <td><?=rad_h($r['investigation_name'])?><div class="rad-small"><?=rad_h($r['modality'])?></div></td>
      <td><?=rad_h($r['source_type'])?><div class="rad-small">ID: <?=rad_h($r['opd_visit_id'] ?: $r['ipd_id'])?></div></td>
