@@ -55,6 +55,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['ajax_action'])) {
             echo json_encode(['success' => true, 'id' => (int)$tenant_pdo->lastInsertId()]);
             exit;
         }
+        if ($_POST['ajax_action'] === 'add_ipd_unit') {
+            $name = strtoupper(preg_replace('/\s+/', ' ', trim((string)($_POST['unit_name'] ?? ''))));
+            $status = isset($_POST['status']) ? 1 : 0;
+            if ($name === '') throw new RuntimeException('IPD Unit Name is required.');
+            $dup = $tenant_pdo->prepare("SELECT id FROM master_ipd_units WHERE org_id = ? AND center_id = ? AND UPPER(TRIM(unit_name)) = UPPER(TRIM(?)) LIMIT 1");
+            $dup->execute([$org_id, $center_id, $name]);
+            if ($dup->fetch()) throw new RuntimeException('This IPD unit already exists.');
+            $stmt = $tenant_pdo->prepare("INSERT INTO master_ipd_units (org_id, center_id, unit_name, status, created_by) VALUES (?, ?, ?, ?, ?)");
+            $stmt->execute([$org_id, $center_id, $name, $status, $user_id ?: null]);
+            echo json_encode(['success' => true, 'id' => (int)$tenant_pdo->lastInsertId(), 'unit_name' => $name, 'unit_value' => strtolower($name)]);
+            exit;
+        }
         echo json_encode(['success' => false, 'error' => 'Invalid action.']);
     } catch (Throwable $e) {
         echo json_encode(['success' => false, 'error' => $e->getMessage()]);
@@ -144,6 +156,7 @@ if (isset($_GET['ajax_masters'])) {
 
         $cats = $tenant_pdo->query("SELECT id, category_name FROM master_categories WHERE org_id = $org_id AND status = 1 ORDER BY category_name")->fetchAll(PDO::FETCH_ASSOC) ?: [];
         $ins  = $tenant_pdo->query("SELECT id, category_id, insurance_name FROM insurance WHERE org_id = $org_id AND status = 1 AND insurance_name IS NOT NULL AND insurance_name != '' ORDER BY insurance_name")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        $ipdUnits = his_fetch_ipd_units($tenant_pdo, $org_id, $center_id, true, $user_id);
 
         echo json_encode([
             'success' => true,
@@ -152,6 +165,7 @@ if (isset($_GET['ajax_masters'])) {
             'rooms' => $rooms,
             'categories' => $cats,
             'insurances' => $ins,
+            'ipd_units' => $ipdUnits,
         ]);
     } catch (Throwable $e) {
         echo json_encode(['success' => false, 'message' => $e->getMessage()]);
@@ -265,6 +279,7 @@ $rooms = $rmStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
 $categories = $tenant_pdo->query("SELECT id, category_name FROM master_categories WHERE org_id = $org_id AND status = 1 ORDER BY category_name")->fetchAll(PDO::FETCH_ASSOC) ?: [];
 $insurances = $tenant_pdo->query("SELECT id, category_id, insurance_name FROM insurance WHERE org_id = $org_id AND status = 1 AND insurance_name IS NOT NULL AND insurance_name != '' ORDER BY insurance_name")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+$ipd_units = his_fetch_ipd_units($tenant_pdo, $org_id, $center_id, true, $user_id);
 
 $tStmt = $tenant_pdo->prepare("
     SELECT t.*,
@@ -299,9 +314,14 @@ require_once __DIR__ . '/layout_header.php';
                     <i class="bi bi-hospital text-primary me-1"></i>
                     Add IPD Service Tariff (Bed, Nursing, Oxygen, Procedures)
                 </span>
-                <a href="master_doctor_services.php" class="btn btn-outline-secondary btn-sm py-0 px-2" style="font-size:11px;">
-                    <i class="bi bi-gear me-1"></i> Manage Services Master
-                </a>
+                <div class="d-flex gap-2">
+                    <a href="master_ipd_units.php" class="btn btn-outline-secondary btn-sm py-0 px-2" style="font-size:11px;">
+                        <i class="bi bi-rulers me-1"></i> Manage IPD Units
+                    </a>
+                    <a href="master_doctor_services.php" class="btn btn-outline-secondary btn-sm py-0 px-2" style="font-size:11px;">
+                        <i class="bi bi-gear me-1"></i> Manage Services Master
+                    </a>
+                </div>
             </div>
 
             <div class="card-body p-3">
@@ -339,16 +359,24 @@ require_once __DIR__ . '/layout_header.php';
                             </select>
                         </div>
 
-                        <div class="col-lg-1 col-md-2">
+                        <div class="col-lg-2 col-md-4">
                             <label class="form-label small fw-semibold text-secondary mb-1">Unit *</label>
-                            <input type="text" list="ipdUnitPresets" name="unit_label" id="unit_label" class="form-control form-control-sm" value="day" required>
-                            <datalist id="ipdUnitPresets">
-                                <option value="day"></option>
-                                <option value="hour"></option>
-                                <option value="shift"></option>
-                                <option value="visit"></option>
-                                <option value="unit"></option>
-                            </datalist>
+                            <div class="input-group input-group-sm">
+                                <select name="unit_label" id="unit_label" class="form-select" required>
+                                    <?php foreach ($ipd_units as $u): ?>
+                                        <?php $uVal = strtolower(trim((string)$u['unit_name'])); ?>
+                                        <option value="<?= htmlspecialchars($uVal) ?>" <?= $uVal === 'day' ? 'selected' : '' ?>>
+                                            <?= htmlspecialchars(strtoupper((string)$u['unit_name'])) ?>
+                                        </option>
+                                    <?php endforeach; ?>
+                                </select>
+                                <button type="button" class="btn btn-outline-primary px-2" data-bs-toggle="modal" data-bs-target="#addIpdUnitModal" title="Add New IPD Unit">
+                                    <i class="bi bi-plus-lg"></i>
+                                </button>
+                                <button type="button" class="btn btn-outline-secondary px-2" onclick="refreshDropdownMasters()" title="Refresh Dropdowns">
+                                    <i class="bi bi-arrow-clockwise"></i>
+                                </button>
+                            </div>
                         </div>
 
                         <!-- Room-Wise Option B Toggle -->
@@ -603,6 +631,33 @@ require_once __DIR__ . '/layout_header.php';
     </div>
 </div>
 
+<div class="modal fade" id="addIpdUnitModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-sm modal-dialog-centered">
+        <div class="modal-content shadow">
+            <div class="modal-header bg-light py-2 px-3 border-bottom">
+                <h6 class="modal-title fw-bold text-primary"><i class="bi bi-rulers"></i> Add IPD Unit</h6>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <form onsubmit="submitAjaxForm(event, 'add_ipd_unit')">
+                <div class="modal-body p-3">
+                    <div class="mb-3">
+                        <label class="form-label small text-secondary fw-semibold mb-1">Unit Name *</label>
+                        <input type="text" name="unit_name" class="form-control form-control-sm text-uppercase" placeholder="E.G. DAY, HOUR, SESSION" maxlength="60" required>
+                    </div>
+                    <div class="form-check form-switch m-0 pb-3 border-bottom">
+                        <input class="form-check-input" type="checkbox" name="status" id="ipdUnitStatus" checked>
+                        <label class="form-check-label small fw-semibold text-secondary" for="ipdUnitStatus">Active Status</label>
+                    </div>
+                </div>
+                <div class="modal-footer p-2 bg-light d-flex justify-content-between border-top-0">
+                    <button type="reset" class="btn btn-light border btn-sm">Reset</button>
+                    <button type="submit" class="btn btn-primary btn-sm fw-semibold">Save</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
 <script>
 let allInsurances = <?= json_encode($insurances, JSON_UNESCAPED_UNICODE) ?>;
 let allRooms = <?= json_encode($rooms, JSON_UNESCAPED_UNICODE) ?>;
@@ -627,7 +682,7 @@ function submitAjaxForm(e, action) {
                 const modal = bootstrap.Modal.getInstance(modalEl);
                 if (modal) modal.hide();
                 form.reset();
-                refreshDropdownMasters();
+                refreshDropdownMasters(res.unit_value || '');
                 Swal.fire({
                     icon: 'success',
                     title: 'Added Successfully',
@@ -643,7 +698,7 @@ function submitAjaxForm(e, action) {
         .catch(() => Swal.fire('Error', 'Network error occurred', 'error'));
 }
 
-function refreshDropdownMasters() {
+function refreshDropdownMasters(selectUnitVal = '') {
     fetch('?ajax_masters=1', { cache: 'no-store' })
         .then(r => r.json())
         .then(data => {
@@ -655,6 +710,30 @@ function refreshDropdownMasters() {
             (data.services || []).forEach(s => { srvHtml += `<option value="${s.id}">${escapeHtml(s.service_name)}</option>`; });
             srvSel.innerHTML = srvHtml;
             srvSel.value = srvVal;
+
+            const unitSel = document.getElementById('unit_label');
+            if (unitSel && Array.isArray(data.ipd_units)) {
+                const chosenNew = (typeof selectUnitVal === 'string') ? selectUnitVal : '';
+                const targetUnit = chosenNew || unitSel.value || 'day';
+                let unitHtml = '';
+                data.ipd_units.forEach(u => {
+                    const name = String(u.unit_name || '').trim();
+                    if (!name) return;
+                    unitHtml += `<option value="${escapeHtml(name.toLowerCase())}">${escapeHtml(name.toUpperCase())}</option>`;
+                });
+                unitSel.innerHTML = unitHtml;
+                const wanted = String(targetUnit).trim().toLowerCase();
+                if (wanted && !Array.from(unitSel.options).some(o => o.value === wanted)) {
+                    const extra = document.createElement('option');
+                    extra.value = wanted;
+                    extra.textContent = wanted.toUpperCase();
+                    unitSel.appendChild(extra);
+                }
+                if (wanted) {
+                    unitSel.value = wanted;
+                    try { sessionStorage.setItem('ipd_tariff_form_unit_label', wanted); } catch (e) {}
+                }
+            }
 
             const rcSel = document.getElementById('room_category_id');
             const rcVal = rcSel.value;
@@ -894,7 +973,17 @@ function editRow(data) {
     document.getElementById('edit_id').value = data.tariff_id;
     document.getElementById('service_id').value = data.service_id || '';
     document.getElementById('charge_head').value = data.charge_head || 'MANUAL';
-    document.getElementById('unit_label').value = data.unit_label || 'day';
+    const unitSel = document.getElementById('unit_label');
+    const unitVal = String(data.unit_label || 'day').trim().toLowerCase() || 'day';
+    if (unitSel) {
+        if (!Array.from(unitSel.options).some(o => o.value === unitVal)) {
+            const extraOpt = document.createElement('option');
+            extraOpt.value = unitVal;
+            extraOpt.textContent = unitVal.toUpperCase();
+            unitSel.appendChild(extraOpt);
+        }
+        unitSel.value = unitVal;
+    }
     const hasRoomScope = !!(data.room_category_id || data.room_id || data.charge_head === 'ROOM');
     toggleRoomFields(hasRoomScope);
     document.getElementById('room_category_id').value = data.room_category_id || '';
